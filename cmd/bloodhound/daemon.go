@@ -149,7 +149,8 @@ For one-shot CI-style execution that does each job once and exits, pass
 		// percentages persist quickly even on a slow first scrape).
 		runIngestOnce(ctx, s, w)
 		runAggregateOnce(ctx, s, w)
-		runPollOnce(ctx, cfg, s, w)
+		cadence := usage.NewCadence(pollIvl)
+		runPollDue(ctx, cfg, s, w, cadence)
 		runReconcileOnce(ctx, s, w)
 		if cfg.PriceSelfHeal {
 			runPriceHealOnce(ctx, cfg, s, w)
@@ -188,7 +189,9 @@ For one-shot CI-style execution that does each job once and exits, pass
 			fmt.Fprintf(w, "[daemon] scheduled %s\n", name)
 		}
 
-		schedule("poll", pollIvl, func() { runPollOnce(ctx, cfg, s, w) })
+		// Each account keeps its own poll clock (see usage.Cadence), so the
+		// poll job just asks often which of them is due.
+		schedule("poll", pollTick, func() { runPollDue(ctx, cfg, s, w, cadence) })
 		schedule("ingest", ingestIvl, func() { runIngestOnce(ctx, s, w) })
 		// Reconcile gets its own short cadence rather than riding the poll.
 		// Pending one-shots have to fire, and expiries have to be swept, even
@@ -260,31 +263,37 @@ func liveClaudeDirs(w io.Writer) []string {
 	return dirs
 }
 
-// apiGate remembers, across polls, which dirs' usage endpoint is backed off
-// after a rate limit, so the daemon goes straight to the pty for them.
-var apiGate = usage.NewAPIGate()
+// pollTick is how often the daemon checks which accounts are due a poll. It
+// only has to be fine enough for the fastest cadence, urgent mode's 60s.
+const pollTick = 15 * time.Second
 
-// runPollOnce reads /usage once for every watched config dir, recording
-// each reading against the account that dir is logged in to. Dirs with no
-// subscription login have no meter and are skipped.
-func runPollOnce(ctx context.Context, cfg config.Config, s *store.Store, w io.Writer) {
+// runPollDue reads /usage for every watched config dir whose cadence says a
+// poll is due, recording each reading against the account that dir is
+// logged in to. Dirs with no subscription login have no meter and are
+// skipped.
+func runPollDue(ctx context.Context, cfg config.Config, s *store.Store, w io.Writer, cadence *usage.Cadence) {
 	for _, dir := range liveClaudeDirs(w) {
 		if err := ctx.Err(); err != nil {
 			return
 		}
+		if !cadence.Due(dir, cfg.UsageSource) {
+			continue
+		}
 		accountID, ident, err := account.Observe(ctx, s, dir, time.Now())
 		if err != nil {
 			fmt.Fprintf(w, "[daemon] poll %s: account: %v\n", dir, err)
+			cadence.Defer(dir)
 			continue
 		}
 		if !ident.OAuth {
+			cadence.Defer(dir)
 			continue
 		}
-		pollDirOnce(ctx, cfg, s, w, dir, accountID)
+		pollDirOnce(ctx, cfg, s, w, dir, accountID, cadence)
 	}
 }
 
-func pollDirOnce(ctx context.Context, cfg config.Config, s *store.Store, w io.Writer, dir string, accountID int64) {
+func pollDirOnce(ctx context.Context, cfg config.Config, s *store.Store, w io.Writer, dir string, accountID int64, cadence *usage.Cadence) {
 	if err := ctx.Err(); err != nil {
 		return
 	}
@@ -297,10 +306,10 @@ func pollDirOnce(ctx context.Context, cfg config.Config, s *store.Store, w io.Wr
 	pollCtx, cancel := context.WithTimeout(ctx, pollBudget)
 	defer cancel()
 	res, fallback, fetchErr := usage.Collect(pollCtx, usage.CollectOptions{
-		Mode: cfg.UsageSource,
-		API:  usage.APIOptions{ConfigDir: dir},
-		PTY:  usage.Options{ClaudeBinary: cfg.ClaudeBinary, ConfigDir: dir},
-		Gate: apiGate,
+		Mode:    cfg.UsageSource,
+		API:     usage.APIOptions{ConfigDir: dir},
+		PTY:     usage.Options{ClaudeBinary: cfg.ClaudeBinary, ConfigDir: dir},
+		Cadence: cadence,
 	})
 	if fallback != nil {
 		fmt.Fprintf(w, "[daemon] poll %s: usage endpoint unavailable (%v), read the /usage panel instead\n", dir, fallback)
@@ -377,8 +386,14 @@ func pollDirOnce(ctx context.Context, cfg config.Config, s *store.Store, w io.Wr
 		if res.WeekPct != nil {
 			week = fmt.Sprintf("%d%%", *res.WeekPct)
 		}
-		fmt.Fprintf(w, "[daemon] poll: ok session=%s week=%s account=%d source=%s (#%d, %.1fs)\n",
-			sess, week, accountID, res.Source, obs.ID, res.ElapsedS)
+		next := ""
+		if cfg.UsageSource != usage.ModePTY {
+			if at := cadence.NextAPI(dir); !at.IsZero() {
+				next = fmt.Sprintf(", next api %s", at.Local().Format("15:04:05"))
+			}
+		}
+		fmt.Fprintf(w, "[daemon] poll: ok session=%s week=%s account=%d source=%s (#%d, %.1fs%s)\n",
+			sess, week, accountID, res.Source, obs.ID, res.ElapsedS, next)
 	}
 }
 

@@ -36,6 +36,9 @@ type Config struct {
 	// having to know it exists.
 	Schema string `json:"$schema,omitempty"`
 
+	// PollIntervalS is the oldest a /usage reading should get. The usage
+	// endpoint sets its own pace inside it (usage.Cadence); in auto mode the
+	// pty fills in whenever that pace falls behind it.
 	PollIntervalS      int `json:"poll_interval_s"`
 	IngestIntervalS    int `json:"ingest_interval_s"`
 	AggregateIntervalS int `json:"aggregate_interval_s"`

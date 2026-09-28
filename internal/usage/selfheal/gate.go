@@ -9,7 +9,7 @@ import (
 // gate enforces two invariants across all callers of Run:
 //
 //  1. **Mutex**: at most one self-heal in flight. The daemon's
-//     runPollOnce and the /api/extractor/retrain handler can both call
+//     poll and the /api/extractor/retrain handler can both call
 //     Run; without serialisation they'd race on claude -p + the
 //     extractor file.
 //

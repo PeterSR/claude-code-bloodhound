@@ -13,7 +13,7 @@
       "type": "integer",
       "minimum": 1,
       "default": 300,
-      "description": "How often the daemon reads /usage for each watched account. A reading from the usage endpoint is one small request; a pty fallback spawns claude and spends real quota. The endpoint allows roughly 30 requests an hour per account, shared with anything else polling it, so this is the one cadence worth thinking about before lowering."
+      "description": "The oldest a /usage reading should get, per watched account. With usage_source \"pty\" it is simply how often the panel is read. With the usage endpoint the daemon sets its own pace inside it, following claude-swap's measured budget of roughly 30 requests an hour per account: never more often than every 3 minutes, every minute while an account climbs within 15 points of full, stretched out for an hour after a rate limit. In \"auto\" mode, when that pace falls behind this interval (after a rate limit, or when this is set below 3 minutes), the pty reads the panel in between. The pty is Claude Code itself and does not spend the endpoint's budget."
     },
     "ingest_interval_s": {
       "type": "integer",
