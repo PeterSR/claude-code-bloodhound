@@ -24,7 +24,7 @@ import (
 // Options for Run.
 type Options struct {
 	// ConfigDirs are the Claude Code config dirs to ingest, each from its
-	// <dir>/projects. Empty => the default dir alone.
+	// <dir>/projects. Resolve them with config.ClaudeConfigDirs.
 	ConfigDirs []string
 	// ProjectsDir overrides ConfigDirs with a single projects dir, whose
 	// parent is treated as its config dir. For tests and --projects-dir.
@@ -63,18 +63,16 @@ func Run(ctx context.Context, s *store.Store, opts Options) (Stats, error) {
 	var walks []walk
 	switch {
 	case opts.ProjectsDir != "":
-		walks = []walk{{filepath.Dir(opts.ProjectsDir), opts.ProjectsDir}}
+		dir := filepath.Dir(filepath.Clean(opts.ProjectsDir))
+		walks = []walk{{config.ClaudeDirAddress(dir), config.ProjectsDirKey(opts.ProjectsDir)}}
 	default:
-		dirs := opts.ConfigDirs
-		if len(dirs) == 0 {
-			d, err := config.DefaultClaudeDir()
-			if err != nil {
-				return st, err
-			}
-			dirs = []string{d}
+		// No dirs is a mistake, never a reason to guess ~/.claude: that can
+		// be another account's by now.
+		if len(opts.ConfigDirs) == 0 {
+			return st, config.ErrNoClaudeDirs
 		}
-		for _, d := range dirs {
-			walks = append(walks, walk{d, filepath.Join(d, "projects")})
+		for _, d := range opts.ConfigDirs {
+			walks = append(walks, walk{d, config.ProjectsDirKey(filepath.Join(d, "projects"))})
 		}
 	}
 	if opts.MinFileSize == 0 {
@@ -114,7 +112,7 @@ func Run(ctx context.Context, s *store.Store, opts Options) (Stats, error) {
 			}
 			st.Accounts[wk.configDir] = id
 		}
-		logins, err := s.LoginsFor(ctx, wk.configDir)
+		logins, err := s.LoginsFor(ctx, config.ClaudeDirKey(wk.configDir))
 		if err != nil {
 			return st, err
 		}

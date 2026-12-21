@@ -3,7 +3,11 @@ package notify
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 )
 
 func TestUndeliverableCoversTheQuietOutcomes(t *testing.T) {
@@ -74,5 +78,40 @@ func TestZeroSenderIsUsable(t *testing.T) {
 	var s Sender
 	if _, err := s.Send(t.Context(), Target{SessionID: "abc"}, ""); !errors.Is(err, ErrEmptyText) {
 		t.Errorf("zero Sender error = %v, want ErrEmptyText (not a nil-client panic)", err)
+	}
+}
+
+func TestSessionsCoverEveryWatchedDir(t *testing.T) {
+	home := t.TempDir()
+	for _, k := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"} {
+		t.Setenv(k, home)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	var dirs []string
+	for i, name := range []string{"one", "two", "not-watched"} {
+		dir := filepath.Join(home, name)
+		if err := os.MkdirAll(filepath.Join(dir, "sessions"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		entry := fmt.Sprintf(`{"sessionId": "s-%s", "name": "n"}`, name)
+		if err := os.WriteFile(filepath.Join(dir, "sessions", fmt.Sprintf("%d.json", 4000000+i)), []byte(entry), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, dir)
+	}
+	if err := config.Save(config.Config{ClaudeDirs: dirs[:2]}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Sessions()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("%v %+v", err, got)
+	}
+	for i, name := range []string{"one", "two"} {
+		if got[i].SessionID != "s-"+name || got[i].Account.ConfigDir != dirs[i] {
+			t.Errorf("%d: %+v", i, got[i])
+		}
+	}
+	if _, err := New().Resolve(Target{SessionID: "s-two"}); !errors.Is(err, ErrNoInbox) {
+		t.Errorf("the second account's session: %v", err)
 	}
 }

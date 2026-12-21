@@ -154,15 +154,20 @@ var doctorCmd = &cobra.Command{
 		cfgPath, err := config.Path()
 		rep.Paths.ConfigFile = cfgPath
 		fmt.Fprintf(w, "  config file: %s%s\n", cfgPath, errSuffix(err))
-		projects, err := config.ClaudeProjectsDir()
-		exists := dirExists(projects)
-		rep.Paths.ClaudeProjectsDir = projects
-		rep.Paths.ClaudeProjectsFound = exists
-		state := "missing"
-		if exists {
-			state = "found"
+		projects, err := config.ClaudeProjectsDirs()
+		rep.Paths.ClaudeProjectsDir = strings.Join(projects, ", ")
+		rep.Paths.ClaudeProjectsFound = len(projects) > 0
+		for _, p := range projects {
+			state := "found"
+			if !dirExists(p) {
+				state = "missing"
+				rep.Paths.ClaudeProjectsFound = false
+			}
+			fmt.Fprintf(w, "  claude projects: %s (%s)\n", p, state)
 		}
-		fmt.Fprintf(w, "  claude projects: %s (%s)%s\n", projects, state, errSuffix(err))
+		if err != nil {
+			fmt.Fprintf(w, "  claude projects: %s\n", errSuffix(err))
+		}
 
 		fmt.Fprintln(w, "\nConfig:")
 		cfg, err := config.Load()
@@ -426,17 +431,17 @@ func doctorAccounts(ctx context.Context, w io.Writer, s *store.Store, rep *docto
 	}
 
 	cfg, err := config.Load()
-	if err != nil {
-		cfg = config.Default()
+	var dirs []string
+	if err == nil {
+		dirs, err = config.ClaudeConfigDirs(cfg)
 	}
-	dirs, err := config.ClaudeConfigDirs(cfg)
 	if err != nil {
 		fmt.Fprintf(w, "  claude_dirs: ERROR: %v\n", err)
 		rep.Errors = append(rep.Errors, fmt.Sprintf("claude_dirs: %v", err))
 		return
 	}
 	for _, d := range dirs {
-		cd := doctorClaudeDir{Dir: d, StateFile: account.StateFile(d), AccountID: current[d]}
+		cd := doctorClaudeDir{Dir: d, StateFile: account.StateFile(d), AccountID: current[config.ClaudeDirKey(d)]}
 		ident, err := account.Read(d)
 		switch {
 		case err != nil:

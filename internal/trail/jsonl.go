@@ -189,12 +189,14 @@ func parseTSms(s string) int64 {
 }
 
 // LocateSessionJSONL finds the on-disk JSONL for a session id under the
-// Claude projects dir, or "" if not found. Used to attribute the
+// Claude projects dirs, or "" if not found. Used to attribute the
 // analyzer's own token cost in interactive mode.
-func LocateSessionJSONL(projectsDir, sessionID string) string {
-	matches, _ := filepath.Glob(filepath.Join(projectsDir, "*", sessionID+".jsonl"))
-	if len(matches) > 0 {
-		return matches[0]
+func LocateSessionJSONL(projectsDirs []string, sessionID string) string {
+	for _, dir := range projectsDirs {
+		matches, _ := filepath.Glob(filepath.Join(dir, "*", sessionID+".jsonl"))
+		if len(matches) > 0 {
+			return matches[0]
+		}
 	}
 	return ""
 }

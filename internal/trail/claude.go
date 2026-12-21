@@ -18,9 +18,9 @@ import (
 // captures the structured result. Mode mirrors self_heal_mode.
 type claudeAnalyzer struct {
 	ClaudeBinary string
-	Mode         string // "interactive" | "headless"
-	Cwd          string // working dir for the analyzer claude
-	ProjectsDir  string // for locating the analyzer's JSONL (interactive cost)
+	Mode         string   // "interactive" | "headless"
+	Cwd          string   // working dir for the analyzer claude
+	ProjectsDirs []string // for locating the analyzer's JSONL (interactive cost)
 	Timeout      time.Duration
 }
 
@@ -106,10 +106,8 @@ func (a claudeAnalyzer) runInteractive(ctx context.Context, bin, mcpPath string,
 	// Cost: sum the analyzer's own JSONL token usage (we skip ingesting
 	// it, so this is the only attribution path in interactive mode).
 	cost := Cost{}
-	if a.ProjectsDir != "" {
-		if p := LocateSessionJSONL(a.ProjectsDir, sessionID); p != "" {
-			cost = sumUsage(p)
-		}
+	if p := LocateSessionJSONL(a.ProjectsDirs, sessionID); p != "" {
+		cost = sumUsage(p)
 	}
 	return Result{Cost: cost}, nil
 }

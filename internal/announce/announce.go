@@ -51,6 +51,7 @@ import (
 	ccsock "github.com/PeterSR/claude-code-socket-transport"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/budget"
+	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 	"github.com/PeterSR/claude-code-bloodhound/internal/events"
 	"github.com/PeterSR/claude-code-bloodhound/internal/notify"
 	"github.com/PeterSR/claude-code-bloodhound/internal/projectconfig"
@@ -154,7 +155,7 @@ func pressureKind(kind string) bool {
 // listSessions reads the machine's session registry. A variable so a test can
 // supply a machine that does not exist; production never replaces it, and
 // nothing outside this package can.
-var listSessions = ccsock.ListSessions
+var listSessions = notify.Sessions
 
 // Stats is what one pass did, for the daemon log.
 type Stats struct {
@@ -459,7 +460,7 @@ func deliver(ctx context.Context, s *store.Store, now time.Time, evs []events.Ev
 		// A session hears about its own account's meter and nobody else's:
 		// a projection on the work account is not a warning for a
 		// conversation spending the personal one.
-		acct, aerr := s.AccountForSession(ctx, sess.SessionID)
+		acct, aerr := s.AccountForSessionIn(ctx, sess.SessionID, config.ClaudeDirKey(sess.Account.ConfigDir))
 		if aerr != nil {
 			st.Errors = append(st.Errors, fmt.Sprintf("%s: account: %v", sess.SessionID, aerr))
 			continue
@@ -1243,7 +1244,7 @@ func coldCache(ctx context.Context, s *store.Store, sessions []ccsock.Session, n
 		}
 		// Priced in the session's own account's points: each meter has its
 		// own calibration.
-		acct, _ := s.AccountForSession(ctx, sess.SessionID)
+		acct, _ := s.AccountForSessionIn(ctx, sess.SessionID, config.ClaudeDirKey(sess.Account.ConfigDir))
 		tokensPerPctCW, _, _, hasCal, _ := s.LatestCalibrationMedian(ctx, acct, "session", 10)
 		in := sessioninsight.ForSession(ctx, s.DB, *ref, now, tokensPerPctCW, hasCal)
 		if in == nil {

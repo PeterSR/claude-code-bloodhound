@@ -32,6 +32,8 @@ import (
 	"time"
 
 	ccsock "github.com/PeterSR/claude-code-socket-transport"
+
+	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 )
 
 // FromName is the attribution the receiving conversation shows. Delivered
@@ -95,6 +97,33 @@ func (s *Sender) c() *ccsock.Client {
 	return s.client
 }
 
+// Sessions lists the registered sessions of every config dir bloodhound
+// watches, each process once. Every Claude Code account has a registry of its
+// own. A registry that cannot be read costs its own sessions only, unless there
+// are none from the others either.
+func Sessions() ([]ccsock.Session, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+	dirs, err := config.ClaudeConfigDirs(cfg)
+	if errors.Is(err, config.ErrNoClaudeDirs) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	accounts := make([]ccsock.Account, len(dirs))
+	for i, d := range dirs {
+		accounts[i] = ccsock.Account{ConfigDir: d}
+	}
+	sessions, err := ccsock.ListSessionsIn(accounts)
+	if err != nil && len(sessions) == 0 {
+		return nil, err
+	}
+	return ccsock.OnePerProcess(sessions), nil
+}
+
 // Send delivers text to the target and returns the message id the receiver
 // assigned. It resolves the target through the registry first so it can verify
 // the entry and probe the socket, rather than writing into a path that may
@@ -121,7 +150,7 @@ func (s *Sender) Send(ctx context.Context, t Target, text string) (string, error
 // ErrUnreachable rather than a match when the session cannot actually receive,
 // so a caller can tell "wrong target" from "right target, no way in".
 func (s *Sender) Resolve(t Target) (ccsock.Session, error) {
-	sessions, err := ccsock.ListSessions()
+	sessions, err := Sessions()
 	if err != nil {
 		return ccsock.Session{}, fmt.Errorf("read session registry: %w", err)
 	}
@@ -175,7 +204,7 @@ func (s *Sender) Resolve(t Target) (ccsock.Session, error) {
 // to list targets, and worth calling before offering a session as an option:
 // the registry lists far more entries than are alive on a dev machine.
 func Reachable() ([]ccsock.Session, error) {
-	sessions, err := ccsock.ListSessions()
+	sessions, err := Sessions()
 	if err != nil {
 		return nil, fmt.Errorf("read session registry: %w", err)
 	}

@@ -22,8 +22,8 @@ var (
 var ingestCmd = &cobra.Command{
 	Use:   "ingest",
 	Short: "Walk Claude Code's session JSONL files and update the local database",
-	Long: `Scans <dir>/projects/*/*.jsonl for every dir in claude_dirs (default
-~/.claude), parses each assistant turn and
+	Long: `Scans <dir>/projects/*/*.jsonl for every dir in claude_dirs (default:
+every account found), parses each assistant turn and
 compaction event, and upserts them into the local store. Files whose mtime
 hasn't changed since the last ingest are skipped (use --force to re-process).
 

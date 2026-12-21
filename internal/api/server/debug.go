@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/api/routes"
@@ -18,7 +19,7 @@ func (s *Server) handleDebug(w http.ResponseWriter, r *http.Request) {
 	stateDir, _ := config.StateDir()
 	cfgDir, _ := config.ConfigDir()
 	cfgFile, _ := config.Path()
-	projects, _ := config.ClaudeProjectsDir()
+	projects, _ := config.ClaudeProjectsDirs()
 	extractorPath, snapPath, _ := usage.ExtractorPaths()
 
 	device, _ := s.Store.DeviceID(ctx)
@@ -35,7 +36,7 @@ func (s *Server) handleDebug(w http.ResponseWriter, r *http.Request) {
 			StateDir:       stateDir,
 			ConfigDir:      cfgDir,
 			ConfigFile:     cfgFile,
-			ClaudeProjects: projects,
+			ClaudeProjects: strings.Join(projects, ", "),
 			ExtractorFile:  extractorPath,
 			ExtractorSnap:  snapPath,
 			DBPath:         s.Store.Path,

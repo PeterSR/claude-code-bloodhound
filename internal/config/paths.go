@@ -2,11 +2,14 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	multiaccount "github.com/PeterSR/claude-code-multi-account-spec/go"
 )
 
 const appName = "bloodhound"
@@ -95,17 +98,6 @@ func StateDir() (string, error) {
 	}
 }
 
-// ClaudeProjectsDir returns where the default config dir keeps its session
-// JSONL files. Only for callers that are not account-aware yet; ingest walks
-// <dir>/projects for every dir in ClaudeConfigDirs.
-func ClaudeProjectsDir() (string, error) {
-	d, err := DefaultClaudeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(d, "projects"), nil
-}
-
 // DefaultClaudeDir is Claude Code's config dir when CLAUDE_CONFIG_DIR is
 // unset: ~/.claude.
 func DefaultClaudeDir() (string, error) {
@@ -116,22 +108,21 @@ func DefaultClaudeDir() (string, error) {
 	return filepath.Join(home, ".claude"), nil
 }
 
-// ClaudeConfigDirs resolves cfg.ClaudeDirs to absolute, cleaned, de-duplicated
-// paths, in the order given. Empty means the default dir alone.
+// ErrNoClaudeDirs is returned when claude_dirs is not set and no Claude Code
+// config dir was found.
+var ErrNoClaudeDirs = errors.New("no Claude Code config dir found")
+
+// ClaudeConfigDirs returns the config dirs to watch, each once, by the path to
+// read them at. With claude_dirs set it is those, in that order. Otherwise it
+// is every Claude Code account on the machine, with the one ~/.claude leads to
+// first, because the first dir is the primary one. See ClaudeDirKey for the
+// name to store anything under.
 func ClaudeConfigDirs(cfg Config) ([]string, error) {
-	if len(cfg.ClaudeDirs) == 0 {
-		d, err := DefaultClaudeDir()
-		if err != nil {
-			return nil, err
-		}
-		return []string{d}, nil
-	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	var out []string
+	var dirs []string
 	for _, d := range cfg.ClaudeDirs {
 		d = strings.TrimSpace(d)
 		if d == "" {
@@ -142,16 +133,99 @@ func ClaudeConfigDirs(cfg Config) ([]string, error) {
 		} else if strings.HasPrefix(d, "~/") {
 			d = filepath.Join(home, d[2:])
 		}
-		d, err = filepath.Abs(d)
-		if err != nil {
+		if d, err = filepath.Abs(d); err != nil {
 			return nil, err
 		}
-		if !seen[d] {
-			seen[d] = true
-			out = append(out, d)
+		dirs = append(dirs, d)
+	}
+	if len(dirs) == 0 {
+		if dirs, err = discoverClaudeDirs(); err != nil {
+			return nil, err
 		}
 	}
+
+	seen := map[string]int{}
+	var out []string
+	for _, d := range dirs {
+		key := ClaudeDirKey(d)
+		if i, ok := seen[key]; ok {
+			// ~/.claude keeps its state file elsewhere, so of two names for
+			// one dir it is the one to read it at.
+			if IsDefaultClaudeDir(d) {
+				out[i] = ClaudeDirAddress(d)
+			}
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, ClaudeDirAddress(d))
+	}
 	return out, nil
+}
+
+// discoverClaudeDirs finds the machine's accounts as the
+// claude-code-multi-account spec describes them.
+func discoverClaudeDirs() ([]string, error) {
+	in, err := multiaccount.FromProcess()
+	if err != nil {
+		return nil, fmt.Errorf("find Claude Code accounts: %w", err)
+	}
+	found, err := multiaccount.SelectAccounts(in, nil)
+	if err != nil {
+		return nil, fmt.Errorf("find Claude Code accounts: %w", err)
+	}
+	def, err := DefaultClaudeDir()
+	if err != nil {
+		return nil, err
+	}
+	var dirs []string
+	for _, a := range found {
+		if ClaudeDirKey(a.ConfigDir) == ClaudeDirKey(def) {
+			dirs = append([]string{a.ConfigDir}, dirs...)
+		} else {
+			dirs = append(dirs, a.ConfigDir)
+		}
+	}
+	if len(dirs) == 0 {
+		return nil, ErrNoClaudeDirs
+	}
+	return dirs, nil
+}
+
+// ClaudeDirKey is the name to store something about a config dir under: its
+// real path. ~/.claude and ~/.claude-<name> can be links that are switched or
+// renamed, and the files behind them must not change owner when that happens.
+func ClaudeDirKey(dir string) string {
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		return real
+	}
+	return filepath.Clean(dir)
+}
+
+// ClaudeDirAddress is the path to read a config dir at. That is dir itself,
+// except for a ~/.claude that is switched between accounts: the link can move
+// between two reads, so its target is used.
+func ClaudeDirAddress(dir string) string {
+	if IsDefaultClaudeDir(dir) && defaultDirIsSwitched(dir) {
+		return ClaudeDirKey(dir)
+	}
+	return dir
+}
+
+// defaultDirIsSwitched reports whether both ~/.claude and ~/.claude.json are
+// links into one account's dir. A ~/.claude that is a link on its own, into
+// dotfiles for example, still has its state file at ~/.claude.json.
+func defaultDirIsSwitched(def string) bool {
+	if _, err := os.Readlink(def); err != nil {
+		return false
+	}
+	target, err := os.Readlink(def + ".json")
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(def), target)
+	}
+	return filepath.Base(target) == ".claude.json" && ClaudeDirKey(filepath.Dir(target)) == ClaudeDirKey(def)
 }
 
 // IsDefaultClaudeDir reports whether dir is ~/.claude, the dir Claude Code
@@ -160,6 +234,29 @@ func ClaudeConfigDirs(cfg Config) ([]string, error) {
 func IsDefaultClaudeDir(dir string) bool {
 	d, err := DefaultClaudeDir()
 	return err == nil && filepath.Clean(dir) == d
+}
+
+// ProjectsDirKey is ClaudeDirKey for a path given as <config dir>/projects.
+func ProjectsDirKey(projectsDir string) string {
+	p := filepath.Clean(projectsDir)
+	return filepath.Join(ClaudeDirKey(filepath.Dir(p)), filepath.Base(p))
+}
+
+// ClaudeProjectsDirs returns where the watched config dirs keep their session
+// transcripts, in the spelling ingest stores them under.
+func ClaudeProjectsDirs() ([]string, error) {
+	cfg, err := Load()
+	if err != nil {
+		return nil, err
+	}
+	dirs, err := ClaudeConfigDirs(cfg)
+	if err != nil {
+		return nil, err
+	}
+	for i, d := range dirs {
+		dirs[i] = ProjectsDirKey(filepath.Join(d, "projects"))
+	}
+	return dirs, nil
 }
 
 // EnsureDir creates dir (and any parents) with sensible permissions.

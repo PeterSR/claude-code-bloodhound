@@ -67,7 +67,7 @@ type Config struct {
 
 	// ClaudeDirs lists the Claude Code config dirs to watch, one per account
 	// for people who run several with CLAUDE_CONFIG_DIR. Each is ingested
-	// and polled for /usage separately. Empty means just ~/.claude. A leading
+	// and polled for /usage separately. Empty means every account found. A leading
 	// "~/" is expanded. Resolve with ClaudeConfigDirs rather than reading it.
 	ClaudeDirs []string `json:"claude_dirs,omitempty"`
 

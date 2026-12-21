@@ -32,7 +32,7 @@ The opt-in **Join the pack** community-insights upload is next - see [Privacy](#
 Three jobs, scheduled either by your OS or by a built-in scheduler:
 
 - `bloodhound poll`: reads the account's `/usage` numbers and persists the observation. It asks the OAuth usage endpoint the `/usage` panel itself renders from, with the token Claude Code already keeps in the config dir, and falls back to driving the Claude Code TUI in a pty and parsing the panel when the endpoint can't answer (see below).
-- `bloodhound ingest`: walks `~/.claude/projects/*.jsonl`, parses every assistant turn and compaction event into local SQLite.
+- `bloodhound ingest`: walks `projects/**/*.jsonl` in the config dir of each account, parses every assistant turn and compaction event into local SQLite.
 - `bloodhound aggregate`: recomputes rolling metrics (sessions, 5-hour buckets, tokens-per-1% calibration, per-session limit attribution) on a slower cadence.
 
 `bloodhound daemon` runs all three on configurable intervals (defaults: poll 5m, ingest 5m, aggregate 15m) and exposes a JSON API over a unix socket at `$XDG_RUNTIME_DIR/bloodhound/api.sock` - no TCP port to conflict with anything on your box.
@@ -40,6 +40,14 @@ Three jobs, scheduled either by your OS or by a built-in scheduler:
 `bloodhound-gui` is a native window that loads the dashboard and proxies its API calls to the daemon's socket. Pre-built for Linux x86_64; macOS / Windows / Linux-arm builds work in principle but aren't shipped yet (see [Platforms](#platforms)). It's a separate binary so the daemon can run headless on machines without a desktop environment.
 
 A `bloodhound status` subcommand renders one line suitable for Claude Code's statusline so you can keep an eye on your quota without leaving the terminal.
+
+## Several accounts
+
+If you run several Claude Code accounts, each with a config dir of its own, bloodhound watches them all: `~/.claude` and every `~/.claude-<name>`. Each account is polled on its own, and turns, limits and calibration are kept apart by who was signed in when they were spent. Set `claude_dirs` to watch only some of them, or dirs with other names. The first one is the primary account, which the status line and the dashboard show unless told otherwise.
+
+Accounts are found as [claude-code-multi-account-spec](https://github.com/PeterSR/claude-code-multi-account-spec) describes them. `~/.claude` may be a link that is switched from one account to another: history is kept under the real directory, so it stays with the account it belongs to. Bloodhound also shares its latest endpoint reading the way that spec describes, so other tools on the machine do not have to spend the endpoint's budget again. The file holds percentages and reset times, never a token.
+
+`bloodhound doctor` lists the dirs it watches and who is signed in to each.
 
 ## Attribution
 

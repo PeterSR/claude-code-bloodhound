@@ -6,6 +6,8 @@ import (
 	"errors"
 	"sort"
 	"strconv"
+
+	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 )
 
 // PlaceholderAccountID is the row 0016_accounts.sql created to own every row
@@ -60,7 +62,10 @@ type Login struct {
 }
 
 // ObserveLogin records that dir is currently logged in to ident, and returns
-// that account's id.
+// that account's id. dir is a config.ClaudeDirKey.
+//
+// A dir that has no history yet takes over what is recorded under other paths
+// that lead to it now, such as ~/.claude or a name that is a link to it.
 //
 // The account row is created on first sight. The dir's login history gains a
 // row only when the account differs from the dir's newest one: at 0 the first
@@ -76,6 +81,14 @@ func (s *Store) ObserveLogin(ctx context.Context, dir string, isDefaultDir bool,
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	aliases, err := unadoptedAliasesTx(ctx, tx, dir)
+	if err != nil {
+		return 0, err
+	}
+	if err := renameSyntheticAccountsTx(ctx, tx, dir, aliases); err != nil {
+		return 0, err
+	}
 
 	var id int64
 	err = tx.QueryRowContext(ctx,
@@ -136,6 +149,10 @@ func (s *Store) ObserveLogin(ctx context.Context, dir string, isDefaultDir bool,
 		return 0, err
 	}
 
+	if err := adoptLoginsTx(ctx, tx, dir, aliases, id); err != nil {
+		return 0, err
+	}
+
 	var cur int64
 	err = tx.QueryRowContext(ctx,
 		`SELECT account_id FROM account_logins WHERE config_dir = ? ORDER BY from_ms DESC LIMIT 1`,
@@ -161,6 +178,97 @@ func (s *Store) ObserveLogin(ctx context.Context, dir string, isDefaultDir bool,
 	}
 
 	return id, tx.Commit()
+}
+
+// unadoptedAliasesTx returns the other paths with login history that lead to
+// dir now, or none when dir has history of its own. ~/.claude comes first.
+// Paths that no longer exist lead nowhere and keep their rows.
+func unadoptedAliasesTx(ctx context.Context, tx *sql.Tx, dir string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT config_dir FROM account_logins ORDER BY config_dir`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, err
+		}
+		switch {
+		case d == dir:
+			return nil, nil
+		case config.ClaudeDirKey(d) != dir:
+		case config.IsDefaultClaudeDir(d):
+			out = append([]string{d}, out...)
+		default:
+			out = append(out, d)
+		}
+	}
+	return out, rows.Err()
+}
+
+// renameSyntheticAccountsTx gives the accounts of a dir without a login, which
+// are named after the dir, the name they have under its key.
+func renameSyntheticAccountsTx(ctx context.Context, tx *sql.Tx, dir string, aliases []string) error {
+	for _, a := range aliases {
+		var from, to int64
+		err := tx.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_uuid = ?`, "dir:"+a).Scan(&from)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_uuid = ?`, "dir:"+dir).Scan(&to)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			_, err = tx.ExecContext(ctx, `UPDATE accounts SET account_uuid = ? WHERE id = ?`, "dir:"+dir, from)
+		case err == nil:
+			err = mergeAccountTx(ctx, tx, from, to)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// adoptLoginsTx moves the login history of aliases to dir. now is the account
+// dir is logged in to. The first alias's history is the base and later rows of
+// the others are added to it.
+func adoptLoginsTx(ctx context.Context, tx *sql.Tx, dir string, aliases []string, now int64) error {
+	var merged []Login
+	for _, a := range aliases {
+		rows, err := loginsFor(ctx, tx, a)
+		if err != nil {
+			return err
+		}
+		// ~/.claude can have been switched to this dir since its last row was
+		// written. Then its history is another dir's, and it stays there.
+		if config.IsDefaultClaudeDir(a) && rows[len(rows)-1].AccountID != now {
+			continue
+		}
+		for _, l := range rows {
+			n := len(merged)
+			if n > 0 && (l.FromMS <= merged[n-1].FromMS || l.AccountID == merged[n-1].AccountID) {
+				continue
+			}
+			merged = append(merged, l)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM account_logins WHERE config_dir = ?`, a); err != nil {
+			return err
+		}
+	}
+	for _, l := range merged {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO account_logins (config_dir, from_ms, account_id) VALUES (?, ?, ?)`,
+			dir, l.FromMS, l.AccountID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // accountScopedTables are the tables whose rows carry an account_id.
@@ -194,9 +302,15 @@ func mergeAccountTx(ctx context.Context, tx *sql.Tx, from, to int64) error {
 	return err
 }
 
-// LoginsFor returns dir's login history, oldest first.
+// LoginsFor returns the login history of dir, a config.ClaudeDirKey, oldest first.
 func (s *Store) LoginsFor(ctx context.Context, dir string) ([]Login, error) {
-	rows, err := s.DB.QueryContext(ctx,
+	return loginsFor(ctx, s.DB, dir)
+}
+
+func loginsFor(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, dir string) ([]Login, error) {
+	rows, err := q.QueryContext(ctx,
 		`SELECT config_dir, from_ms, account_id FROM account_logins
 		  WHERE config_dir = ? ORDER BY from_ms ASC`, dir)
 	if err != nil {
@@ -365,6 +479,24 @@ func (s *Store) PrimaryAccountID(ctx context.Context) (int64, error) {
 // ingested turns yet (it just started) falls back to the primary account.
 func (s *Store) AccountForSession(ctx context.Context, sessionUUID string) (int64, error) {
 	return s.accountForNewestTurn(ctx, `session_uuid = ?`, sessionUUID)
+}
+
+// AccountForSessionIn is AccountForSession for a session known to run on a
+// config dir, given by its key. Before its first turn is ingested it belongs to
+// the login of that dir, so it does not hear about the primary account's meter
+// when it spends another one.
+func (s *Store) AccountForSessionIn(ctx context.Context, sessionUUID, configDir string) (int64, error) {
+	var id int64
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT account_id FROM (
+			SELECT * FROM (SELECT 0 AS pref, account_id FROM turns WHERE session_uuid = ? ORDER BY ts_unix_ms DESC LIMIT 1)
+			UNION ALL
+			SELECT * FROM (SELECT 1 AS pref, account_id FROM account_logins WHERE config_dir = ? ORDER BY from_ms DESC LIMIT 1)
+		) ORDER BY pref LIMIT 1`, sessionUUID, configDir).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s.PrimaryAccountID(ctx)
+	}
+	return id, err
 }
 
 // AccountForCwd is the account of the newest turn in a working directory,

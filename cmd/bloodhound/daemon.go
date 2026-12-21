@@ -248,21 +248,33 @@ func durationS(override, configured, fallback int) time.Duration {
 	return time.Duration(fallback) * time.Second
 }
 
-// liveClaudeDirs resolves the config dirs to watch from the config file as it
-// is now, so adding an account's dir takes effect without a daemon restart.
-// Falls back to the default dir alone if the config cannot be read.
-func liveClaudeDirs(w io.Writer) []string {
-	cfg, err := config.Load()
-	if err != nil {
-		cfg = config.Default()
-	}
-	dirs, err := config.ClaudeConfigDirs(cfg)
-	if err != nil {
-		fmt.Fprintf(w, "[daemon] claude_dirs: %v\n", err)
-		return nil
-	}
-	return dirs
+// claudeDirs resolves the config dirs to watch from the config file as it is
+// now, so adding an account's dir takes effect without a daemon restart.
+type claudeDirs struct {
+	mu   sync.Mutex
+	last []string
 }
+
+// current returns the dirs to watch. When the config cannot be read, or no dir
+// is found, it is the last list that worked, and nothing before there was one:
+// the caller skips that round. Guessing ~/.claude instead could book one
+// account's transcripts on another.
+func (c *claudeDirs) current(w io.Writer) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cfg, err := config.Load()
+	if err == nil {
+		var dirs []string
+		if dirs, err = config.ClaudeConfigDirs(cfg); err == nil {
+			c.last = dirs
+			return dirs
+		}
+	}
+	fmt.Fprintf(w, "[daemon] claude_dirs: %v (using the last list: %v)\n", err, c.last)
+	return c.last
+}
+
+var liveClaudeDirs claudeDirs
 
 // pollTick is how often the daemon checks which accounts are due a poll. It
 // only has to be fine enough for the fastest cadence, urgent mode's 60s.
@@ -273,7 +285,7 @@ const pollTick = 15 * time.Second
 // logged in to. Dirs with no subscription login have no meter and are
 // skipped.
 func runPollDue(ctx context.Context, cfg config.Config, s *store.Store, w io.Writer, cadence *usage.Cadence) {
-	for _, dir := range liveClaudeDirs(w) {
+	for _, dir := range liveClaudeDirs.current(w) {
 		if err := ctx.Err(); err != nil {
 			return
 		}
@@ -290,11 +302,11 @@ func runPollDue(ctx context.Context, cfg config.Config, s *store.Store, w io.Wri
 			cadence.Defer(dir)
 			continue
 		}
-		pollDirOnce(ctx, cfg, s, w, dir, accountID, cadence)
+		pollDirOnce(ctx, cfg, s, w, dir, accountID, ident, cadence)
 	}
 }
 
-func pollDirOnce(ctx context.Context, cfg config.Config, s *store.Store, w io.Writer, dir string, accountID int64, cadence *usage.Cadence) {
+func pollDirOnce(ctx context.Context, cfg config.Config, s *store.Store, w io.Writer, dir string, accountID int64, ident account.Identity, cadence *usage.Cadence) {
 	if err := ctx.Err(); err != nil {
 		return
 	}
@@ -362,6 +374,12 @@ func pollDirOnce(ctx context.Context, cfg config.Config, s *store.Store, w io.Wr
 		} else {
 			fmt.Fprintf(w, "[daemon] poll: self-heal failed (%v) — next poll will retry; manual retrain available from the Debug page; trace=%s\n",
 				heal.Err, tracePath)
+		}
+	}
+
+	if fetchErr == nil {
+		if err := usage.Publish(ident.AccountUUID, ident.OrgUUID, res); err != nil {
+			fmt.Fprintf(w, "[daemon] poll %s: %v\n", dir, err)
 		}
 	}
 
@@ -543,7 +561,11 @@ func runIngestOnce(ctx context.Context, s *store.Store, w io.Writer) {
 	}
 	ictx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	stats, err := ingest.Run(ictx, s, ingest.Options{ConfigDirs: liveClaudeDirs(w)})
+	dirs := liveClaudeDirs.current(w)
+	if len(dirs) == 0 {
+		return
+	}
+	stats, err := ingest.Run(ictx, s, ingest.Options{ConfigDirs: dirs})
 	if err != nil {
 		fmt.Fprintf(w, "[daemon] ingest: error %v\n", err)
 		return

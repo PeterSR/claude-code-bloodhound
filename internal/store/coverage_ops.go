@@ -99,8 +99,8 @@ func (r CoverageReport) TotalMissing() int {
 
 // CoverageOptions configures CheckCoverage.
 type CoverageOptions struct {
-	// ProjectsDir overrides the Claude Code projects dir; empty uses
-	// config.ClaudeProjectsDir(), same fallback ingest.Options uses.
+	// ProjectsDir overrides the Claude Code projects dirs; empty uses
+	// config.ClaudeProjectsDirs(), the ones the daemon ingests.
 	ProjectsDir string
 	// MinFileSize mirrors ingest.Options.MinFileSize: a top-level file
 	// below this is a legitimate skip, not a gap. Should be passed the
@@ -259,13 +259,12 @@ func computeCoverage(files []classifiedFile, ingestedHashes, trailUUIDs map[stri
 // this check, while unattributed stays near zero throughout. This check
 // instead counts files, independent of anything attribution computes.
 func (s *Store) CheckCoverage(ctx context.Context, opts CoverageOptions) (CoverageReport, error) {
-	projectsDir := opts.ProjectsDir
-	if projectsDir == "" {
-		dir, err := config.ClaudeProjectsDir()
-		if err != nil {
+	projectsDirs := []string{opts.ProjectsDir}
+	if opts.ProjectsDir == "" {
+		var err error
+		if projectsDirs, err = config.ClaudeProjectsDirs(); err != nil {
 			return CoverageReport{}, err
 		}
-		projectsDir = dir
 	}
 	minFileSize := opts.MinFileSize
 	if minFileSize == 0 {
@@ -273,7 +272,13 @@ func (s *Store) CheckCoverage(ctx context.Context, opts CoverageOptions) (Covera
 	}
 
 	var files []classifiedFile
-	if _, statErr := os.Stat(projectsDir); statErr == nil {
+	for _, dir := range projectsDirs {
+		projectsDir := config.ProjectsDirKey(dir)
+		if _, statErr := os.Stat(projectsDir); errors.Is(statErr, fs.ErrNotExist) {
+			continue
+		} else if statErr != nil {
+			return CoverageReport{}, statErr
+		}
 		walkErr := filepath.WalkDir(projectsDir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -304,8 +309,6 @@ func (s *Store) CheckCoverage(ctx context.Context, opts CoverageOptions) (Covera
 		if walkErr != nil {
 			return CoverageReport{}, walkErr
 		}
-	} else if !errors.Is(statErr, fs.ErrNotExist) {
-		return CoverageReport{}, statErr
 	}
 	// A missing projects dir (fresh machine, wrong override) reports zero
 	// files of every shape rather than erroring, the same tolerance
@@ -325,7 +328,7 @@ func (s *Store) CheckCoverage(ctx context.Context, opts CoverageOptions) (Covera
 	}
 
 	report := computeCoverage(files, ingestedHashes, trailUUIDs, minFileSize)
-	report.ProjectsDir = projectsDir
+	report.ProjectsDir = strings.Join(projectsDirs, ", ")
 	return report, nil
 }
 

@@ -56,7 +56,7 @@ func Run(ctx context.Context, s *store.Store, cfg config.Config, w io.Writer) (S
 		window = 1800
 	}
 
-	projectsDir, err := config.ClaudeProjectsDir()
+	projectsDirs, err := config.ClaudeProjectsDirs()
 	if err != nil {
 		return st, err
 	}
@@ -80,7 +80,7 @@ func Run(ctx context.Context, s *store.Store, cfg config.Config, w io.Writer) (S
 		ClaudeBinary: cfg.ClaudeBinary,
 		Mode:         cfg.TrailMode,
 		Cwd:          stateDir, // pinned (shares the daemon's trusted dir)
-		ProjectsDir:  projectsDir,
+		ProjectsDirs: projectsDirs,
 		Timeout:      120 * time.Second,
 	}
 
@@ -88,7 +88,7 @@ func Run(ctx context.Context, s *store.Store, cfg config.Config, w io.Writer) (S
 		if err := ctx.Err(); err != nil {
 			return st, err
 		}
-		path := LocateSessionJSONL(projectsDir, ref.UUID)
+		path := LocateSessionJSONL(projectsDirs, ref.UUID)
 		if path == "" {
 			st.Skipped++
 			continue

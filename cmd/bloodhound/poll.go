@@ -71,6 +71,8 @@ re-learn the extractor against a fresh capture.`,
 			dir = dirs[0]
 		} else if dir, err = filepath.Abs(dir); err != nil {
 			return err
+		} else {
+			dir = config.ClaudeDirAddress(dir)
 		}
 		accountID, ident, err := account.Observe(ctx, s, dir, time.Now())
 		if err != nil {
@@ -100,6 +102,12 @@ re-learn the extractor against a fresh capture.`,
 		obs, recErr := s.RecordUsage(ctx, accountID, res, fetchErr)
 		if recErr != nil {
 			return fmt.Errorf("record: %w", recErr)
+		}
+
+		if fetchErr == nil {
+			if err := usage.Publish(ident.AccountUUID, ident.OrgUUID, res); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warn: %v\n", err)
+			}
 		}
 
 		// Reconcile here too, so a cron-scheduled install (no daemon, just

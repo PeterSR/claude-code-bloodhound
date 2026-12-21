@@ -54,7 +54,7 @@ type stateFile struct {
 // file that exists but will not parse is an error, because Claude Code
 // rewrites it constantly and a torn read must not be mistaken for a logout.
 func Read(dir string) (Identity, error) {
-	synthetic := Identity{AccountIdentity: store.AccountIdentity{AccountUUID: "dir:" + dir}}
+	synthetic := Identity{AccountIdentity: store.AccountIdentity{AccountUUID: "dir:" + config.ClaudeDirKey(dir)}}
 
 	data, err := os.ReadFile(StateFile(dir))
 	if os.IsNotExist(err) {
@@ -93,7 +93,12 @@ func Observe(ctx context.Context, s *store.Store, dir string, now time.Time) (in
 	if err != nil {
 		return 0, Identity{}, err
 	}
-	id, err := s.ObserveLogin(ctx, dir, config.IsDefaultClaudeDir(dir), ident.AccountIdentity, now.UnixMilli())
+	key := config.ClaudeDirKey(dir)
+	def, err := config.DefaultClaudeDir()
+	if err != nil {
+		return 0, Identity{}, err
+	}
+	id, err := s.ObserveLogin(ctx, key, key == config.ClaudeDirKey(def), ident.AccountIdentity, now.UnixMilli())
 	if err != nil {
 		return 0, Identity{}, err
 	}
