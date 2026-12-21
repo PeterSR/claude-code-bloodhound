@@ -65,6 +65,10 @@
             "type": "boolean",
             "default": false,
             "description": "Whether a miss fails the extraction. The percentages and reset times are required; anything optional is a nicety the panel may or may not carry."
+          },
+          "optional_if": {
+            "type": "string",
+            "description": "Go regexp applied to the whole captured panel, only on a required field. When the field does not match but this does, the field is recorded as absent and the extraction still succeeds. It must prove the field is not on the panel at all, not merely that it was not seen: the bundled session rules match only a capture showing the panel from its tab bar to the weekly block with no gauge in between, so plans without a 5-hour limit read cleanly while a truncated capture still fails."
           }
         }
       }

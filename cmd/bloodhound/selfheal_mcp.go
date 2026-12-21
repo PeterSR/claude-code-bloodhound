@@ -83,7 +83,7 @@ var selfhealMCPCmd = &cobra.Command{
 
 		mcpServer.AddTool(
 			mcp.NewTool(selfheal.ToolSaveExtractor,
-				mcp.WithDescription(`Persist a set of FieldRules as the active extractor. Each rule is {name, type ("int"|"string"), regex, group, required}. The server validates the schema, dry-runs against the current grid, and only saves if every required field extracts. Returns ok=true on success; on failure returns missing[] so you can refine and retry.`),
+				mcp.WithDescription(`Persist a set of FieldRules as the active extractor. Each rule is {name, type ("int"|"string"), regex, group, required, optional_if}; optional_if is a regex that proves the field is absent from the panel, allowed on the session fields only. The server validates the schema, dry-runs against the current grid, and only saves if every required field extracts. Returns ok=true on success; on failure returns missing[] so you can refine and retry.`),
 				mcp.WithArray("fields", mcp.Description("list of FieldRule objects"), mcp.Required()),
 			),
 			relayHandler(bridge, selfheal.ToolSaveExtractor, func(r mcp.CallToolRequest) (any, error) {

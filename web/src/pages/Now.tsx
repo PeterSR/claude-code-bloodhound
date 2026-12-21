@@ -135,6 +135,8 @@ export default function Now() {
               pollAgeS={data.last_poll?.age_s}
               pollIntervalS={data.poll_interval_s}
               quota={data.quota}
+              // A good reading without a session means the plan has none.
+              emptyText={data.last_poll?.parse_ok ? 'No 5-hour limit on this plan.' : undefined}
             />
             <WindowCard
               label="Week"
@@ -374,6 +376,7 @@ function WindowCard({
   pollAgeS,
   pollIntervalS,
   quota,
+  emptyText = 'No data yet.',
 }: {
   label: string;
   window: WindowState | null;
@@ -387,6 +390,8 @@ function WindowCard({
   pollIntervalS?: number;
   /** Account-level quota verdict, for the cap badge's tooltip. */
   quota?: QuotaState | null;
+  /** What to say when there is no window. */
+  emptyText?: string;
 }) {
   const chart = useMemo(() => {
     if (!w || !w.window_start_ts || !w.reset_ts) return null;
@@ -577,7 +582,7 @@ function WindowCard({
     return (
       <div className="rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 p-6">
         <div className="text-xs uppercase tracking-wider text-zinc-500">{label}</div>
-        <div className="mt-2 text-zinc-500">No data yet.</div>
+        <div className="mt-2 text-zinc-500">{emptyText}</div>
       </div>
     );
   }

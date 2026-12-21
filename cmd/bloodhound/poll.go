@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -120,6 +121,7 @@ re-learn the extractor against a fresh capture.`,
 				"session_reset":          res.SessionResetRaw,
 				"week_reset":             res.WeekResetRaw,
 				"missing":                res.Extracted.Missing,
+				"absent":                 res.Extracted.Absent,
 				"observation_id":         obs.ID,
 				"session_reset_detected": obs.SessionResetDetected,
 				"week_reset_detected":    obs.WeekResetDetected,
@@ -148,7 +150,11 @@ re-learn the extractor against a fresh capture.`,
 		if fetchErr != nil {
 			fmt.Fprintf(w, "  error: %v\n", fetchErr)
 		}
-		printPct(w, "session", res.SessionPct, resetLabel(res.SessionResetAt, res.SessionResetRaw))
+		if res.SessionPct == nil && slices.Contains(res.Extracted.Absent, "session_pct") {
+			fmt.Fprintf(w, "  %-20s none (no 5-hour limit on this plan)\n", "session")
+		} else {
+			printPct(w, "session", res.SessionPct, resetLabel(res.SessionResetAt, res.SessionResetRaw))
+		}
 		printPct(w, "week (all models)", res.WeekPct, resetLabel(res.WeekResetAt, res.WeekResetRaw))
 		if len(res.Extracted.Missing) > 0 && res.Source == usage.SourcePTY {
 			fmt.Fprintf(w, "  ⚠  required fields missing: %v\n", res.Extracted.Missing)

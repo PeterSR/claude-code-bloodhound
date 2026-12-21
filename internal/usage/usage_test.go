@@ -268,3 +268,101 @@ func TestPanelCaptured_SeparatesCaptureFailureFromExtractorDrift(t *testing.T) {
 		})
 	}
 }
+
+// A plan without a 5-hour limit: the panel runs from its tab bar straight to
+// the weekly block. Synthetic text, shaped like the real panel.
+const fakePanelNoSession = `
+❯ /usage
+  Settings  Status   Config   Usage   Stats
+
+  Session Code
+  Total cost:            $0.0000
+
+  Current week (all models)
+  ██████████████████████████████▌                    61% used
+  Resets Nov 6, 12am (Europe/Copenhagen)
+
+  Current week (Fable)
+                                                     0% used
+  Resets Nov 6, 12am (Europe/Copenhagen)
+`
+
+func TestDefaultExtractor_NoSessionWindowIsAbsentNotMissing(t *testing.T) {
+	out := loadDefault(t).Apply(fakePanelNoSession)
+	if len(out.Missing) != 0 {
+		t.Fatalf("missing: %v", out.Missing)
+	}
+	want := []string{"session_pct", "session_reset", "session_reset_tz"}
+	if strings.Join(out.Absent, ",") != strings.Join(want, ",") {
+		t.Errorf("absent: want %v, got %v", want, out.Absent)
+	}
+	if got := out.Values["week_pct"]; got != 61 {
+		t.Errorf("week_pct: want 61, got %v", got)
+	}
+}
+
+// A capture that lost the top of the panel lacks the session block too, but
+// it proves nothing about the plan, so it must still fail.
+func TestDefaultExtractor_TruncatedCaptureStillMissesSession(t *testing.T) {
+	cut := fakePanelNoSession[strings.Index(fakePanelNoSession, "  Current week (all"):]
+	out := loadDefault(t).Apply(cut)
+	if len(out.Absent) != 0 {
+		t.Errorf("absent on a truncated capture: %v", out.Absent)
+	}
+	if len(out.Missing) != 3 {
+		t.Errorf("missing: want the three session fields, got %v", out.Missing)
+	}
+}
+
+// A session block under a new name still has a gauge above the weekly one.
+// That is drift for self-heal to fix, not an absent window.
+func TestDefaultExtractor_RenamedSessionBlockStillMisses(t *testing.T) {
+	renamed := strings.Replace(fakePanelNoSession, "  Current week (all models)",
+		"  5-hour window\n  ████    16% used\n  Resets 2am (Europe/Copenhagen)\n\n  Current week (all models)", 1)
+	out := loadDefault(t).Apply(renamed)
+	if len(out.Absent) != 0 || len(out.Missing) != 3 {
+		t.Errorf("absent=%v missing=%v", out.Absent, out.Missing)
+	}
+}
+
+func TestExtractorValidate_OptionalIfNeedsRequired(t *testing.T) {
+	ex := &Extractor{Version: ExtractorVersion, Fields: []FieldRule{
+		{Name: "x", Type: "int", Regex: `(\d+)`, Group: 1, OptionalIf: `y`},
+	}}
+	if err := ex.Validate(); err == nil {
+		t.Fatal("optional_if on a non-required field must be refused")
+	}
+	ex.Fields[0].Required = true
+	ex.Fields[0].OptionalIf = `(`
+	if err := ex.Validate(); err == nil {
+		t.Fatal("a bad optional_if regex must be refused")
+	}
+}
+
+func TestCheckOptionalIf(t *testing.T) {
+	withSession := strings.Replace(fakePanelNoSession, "  Current week (all models)",
+		"  Current session\n  ████    16% used\n  Resets 2am (Europe/Copenhagen)\n\n  Current week (all models)", 1)
+	def := loadDefault(t)
+	for _, grid := range []string{fakePanelNoSession, withSession} {
+		if err := def.CheckOptionalIf(grid); err != nil {
+			t.Errorf("the bundled rule: %v", err)
+		}
+	}
+	for name, tc := range map[string]struct{ rule, grid string }{
+		"field is on the panel": {`Settings`, withSession},
+		"matches empty text":    {`x*`, fakePanelNoSession},
+		"matches the cut panel": {`Current week`, fakePanelNoSession},
+		"ignores other gauges":  {`(?s)Settings.*Current\s*week`, fakePanelNoSession},
+		"no weekly block found": {`(?s)Settings[^%]*Weekly limit`, strings.ReplaceAll(fakePanelNoSession, "Current week", "Weekly limit")},
+	} {
+		ex := &Extractor{Version: ExtractorVersion, Fields: []FieldRule{
+			{Name: "session_pct", Type: "int", Regex: `Current session[^%]*?(\d+)% used`, Group: 1, Required: true, OptionalIf: tc.rule},
+		}}
+		if err := ex.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if err := ex.CheckOptionalIf(tc.grid); err == nil {
+			t.Errorf("%s: %q was accepted", name, tc.rule)
+		}
+	}
+}

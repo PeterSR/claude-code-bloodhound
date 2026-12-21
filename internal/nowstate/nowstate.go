@@ -37,7 +37,8 @@ import (
 // Compute builds the pool-state fields of the /api/now payload: OK,
 // Session, Week, LastPoll, NowMS, PollIntervalS, and StaleAfterS.
 // Session/Week are nil when the latest observation didn't carry that
-// bucket's percentage (never captured yet, or a misparse); LastPoll is nil
+// bucket's percentage (never captured yet, a misparse, or a plan without
+// that limit); LastPoll is nil
 // only when there is no observation at all.
 //
 // The last two fields come from config.Load(), read here rather than

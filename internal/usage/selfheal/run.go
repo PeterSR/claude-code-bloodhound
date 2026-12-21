@@ -104,6 +104,16 @@ var defaultRequired = []string{
 	"week_reset_tz",
 }
 
+// mayBeAbsent names the fields a saved extractor may give an optional_if.
+// The session window is the one part of the panel that some plans do not
+// have; the weekly window is always there, so a rule that let it go missing
+// could only hide drift.
+var mayBeAbsent = map[string]bool{
+	"session_pct":      true,
+	"session_reset":    true,
+	"session_reset_tz": true,
+}
+
 // Run executes one self-heal attempt end-to-end:
 //  1. spawn the inner claude in a pty (the one being scraped)
 //  2. wrap that pty in a Session + start a BridgeServer
@@ -312,7 +322,9 @@ Drive sequence:
   4. For each required field below, propose a regex and use test_regex to verify.
      Refine until the captured value is exactly what the field name describes
      (session_pct must be from "Current session" not "Current week" etc.).
-  5. save_extractor with all required fields. Stop as soon as it returns ok=true.
+  5. save_extractor with all required fields, each with required=true. Stop as soon as it returns ok=true.
+
+Plans without a 5-hour limit show no "Current session" block. Give each session_* field an optional_if regex that matches only when the capture proves the block is not there: the panel visible from its top (the tab bar) down to the weekly block with no "%%" in between. It must not match a capture that lost the top of the panel, or one whose session block was merely renamed. optional_if is refused on any other field.
 
 Required fields: %s
 

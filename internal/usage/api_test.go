@@ -151,3 +151,79 @@ func TestParseRetryAfter(t *testing.T) {
 		}
 	}
 }
+
+// Plans without a 5-hour limit send five_hour null and no session entry in
+// limits. That is a reading with no session window, not a moved response.
+func TestFetchAPI_DeclaredNoSessionLimitIsAReading(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"five_hour": null,
+		  "seven_day": {"utilization": 61.0, "resets_at": "2026-01-05T23:00:00.804527+00:00"},
+		  "limits": [{"kind": "weekly_all", "group": "weekly", "percent": 61}]}`))
+	}))
+	defer srv.Close()
+	dir := writeCreds(t, "tok", testNow.Add(time.Hour))
+
+	res, err := FetchAPI(context.Background(), apiOpts(dir, srv.URL))
+	if err != nil || !res.OK {
+		t.Fatalf("ok=%v err=%v missing=%v", res.OK, err, res.Extracted.Missing)
+	}
+	if res.SessionPct != nil || res.WeekPct == nil || *res.WeekPct != 61 {
+		t.Errorf("session=%v week=%v", res.SessionPct, res.WeekPct)
+	}
+	if len(res.Extracted.Absent) == 0 || res.Extracted.Absent[0] != "session_pct" {
+		t.Errorf("absent: %v", res.Extracted.Absent)
+	}
+}
+
+// Without the limits list there is nothing saying the window is gone on
+// purpose, so a null five_hour stays a reason to fall back.
+func TestFetchAPI_NullFiveHourWithoutLimitsIsAnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"five_hour": null, "seven_day": {"utilization": 61.0}}`))
+	}))
+	defer srv.Close()
+	dir := writeCreds(t, "tok", testNow.Add(time.Hour))
+
+	res, err := FetchAPI(context.Background(), apiOpts(dir, srv.URL))
+	if err == nil || res.OK {
+		t.Fatalf("ok=%v err=%v", res.OK, err)
+	}
+	if len(res.Extracted.Missing) != 1 || res.Extracted.Missing[0] != "session_pct" {
+		t.Errorf("missing: %v", res.Extracted.Missing)
+	}
+}
+
+// Only a list of weekly limits proves there is no session window.
+func TestFetchAPI_LimitsThatProveNothing(t *testing.T) {
+	for name, limits := range map[string]string{
+		"empty list":     `[]`,
+		"empty entry":    `[{}]`,
+		"session listed": `[{"kind": "session", "group": "session"}, {"kind": "weekly_all", "group": "weekly"}]`,
+		"not a list":     `{"weekly_all": {}}`,
+		"odd group":      `[{"group": 7}]`,
+		"unknown group":  `[{"kind": "five_hour", "group": "short"}, {"kind": "weekly_all", "group": "weekly"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"five_hour": null, "seven_day": {"utilization": 61.0}, "limits": ` + limits + `}`))
+			}))
+			defer srv.Close()
+			res, err := FetchAPI(context.Background(), apiOpts(writeCreds(t, "tok", testNow.Add(time.Hour)), srv.URL))
+			if err == nil || res.OK || len(res.Extracted.Absent) != 0 {
+				t.Errorf("ok=%v err=%v absent=%v", res.OK, err, res.Extracted.Absent)
+			}
+		})
+	}
+}
+
+// Both windows are there, so a new shape of limits must not fail the reading.
+func TestFetchAPI_OddLimitsDoNotFailAGoodReading(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"five_hour": {"utilization": 5}, "seven_day": {"utilization": 61}, "limits": {"weekly": 7}}`))
+	}))
+	defer srv.Close()
+	res, err := FetchAPI(context.Background(), apiOpts(writeCreds(t, "tok", testNow.Add(time.Hour)), srv.URL))
+	if err != nil || !res.OK || res.SessionPct == nil || *res.SessionPct != 5 {
+		t.Errorf("ok=%v err=%v session=%v", res.OK, err, res.SessionPct)
+	}
+}

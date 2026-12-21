@@ -25,7 +25,10 @@ var ErrExtractorVersionMismatch = errors.New("extractor version mismatch")
 //	v1 — initial: session_pct / week_pct + optional reset strings
 //	v2 — added session_reset_tz / week_reset_tz so reset times are parsed
 //	     in the user's actual timezone instead of being treated as UTC
-const ExtractorVersion = 2
+//	v3: added optional_if, so a required field can be declared absent
+//	     rather than missing when the panel shows it was never there
+//	     (the session window, on plans without a 5-hour limit)
+const ExtractorVersion = 3
 
 // FieldRule is one named extraction in the DSL. Strictly regex-based so
 // the language stays non-Turing-complete and trivially safe to evaluate.
@@ -39,6 +42,20 @@ type FieldRule struct {
 	Regex    string `json:"regex"`
 	Group    int    `json:"group"` // 0 = whole match, 1 = first capture, ...
 	Required bool   `json:"required"`
+
+	// OptionalIf, when set on a required field, is a regex over the whole
+	// capture that proves the field is not on this panel at all. A miss
+	// while it matches is reported as Absent instead of Missing, so the
+	// extraction still succeeds.
+	//
+	// It has to prove absence, not merely fail to see the field. The
+	// session window is the case it exists for: plans without a 5-hour
+	// limit render no "Current session" block, but a capture that lost the
+	// top of the panel lacks that block too, and so does a panel whose
+	// session header was renamed. Both of those must still fail loudly, so
+	// the bundled rule only matches a capture that shows the panel from its
+	// tab bar down to the weekly block with no gauge in between.
+	OptionalIf string `json:"optional_if,omitempty"`
 }
 
 // ExtractorSchemaURL is written as the "$schema" of every extractor bloodhound
@@ -64,8 +81,9 @@ type Extractor struct {
 }
 
 type compiledRule struct {
-	rule FieldRule
-	re   *regexp.Regexp
+	rule       FieldRule
+	re         *regexp.Regexp
+	optionalIf *regexp.Regexp // nil when the rule has no optional_if
 }
 
 // Validate checks the version, types, and that every regex compiles. Must
@@ -103,7 +121,16 @@ func (e *Extractor) Validate() error {
 		if f.Group > re.NumSubexp() {
 			return fmt.Errorf("field %q: group %d exceeds NumSubexp %d", f.Name, f.Group, re.NumSubexp())
 		}
-		e.compiled = append(e.compiled, compiledRule{rule: f, re: re})
+		c := compiledRule{rule: f, re: re}
+		if f.OptionalIf != "" {
+			if !f.Required {
+				return fmt.Errorf("field %q: optional_if on a field that is not required", f.Name)
+			}
+			if c.optionalIf, err = regexp.Compile(f.OptionalIf); err != nil {
+				return fmt.Errorf("field %q: optional_if compile: %w", f.Name, err)
+			}
+		}
+		e.compiled = append(e.compiled, c)
 	}
 	return nil
 }
@@ -115,40 +142,96 @@ type Extracted struct {
 	// Missing lists the names of *required* fields that didn't match
 	// (or whose match couldn't be type-converted).
 	Missing []string `json:"missing,omitempty"`
+	// Absent lists required fields that didn't match while their
+	// optional_if did: the panel shows the field is not there to read.
+	// Unlike Missing, these do not fail the extraction.
+	Absent []string `json:"absent,omitempty"`
 }
 
 // Apply runs every rule against text and returns the typed values plus the
-// list of unmet required fields. Never errors — failures land in Missing.
+// list of unmet required fields. Never errors: failures land in Missing,
+// or in Absent when the rule's optional_if says the field is not there.
 func (e *Extractor) Apply(text string) Extracted {
 	out := Extracted{Values: map[string]any{}}
 	for _, c := range e.compiled {
-		m := c.re.FindStringSubmatch(text)
-		if m == nil || c.rule.Group >= len(m) {
-			if c.rule.Required {
-				out.Missing = append(out.Missing, c.rule.Name)
-			}
+		if v, ok := c.value(text); ok {
+			out.Values[c.rule.Name] = v
 			continue
 		}
-		raw := strings.TrimSpace(m[c.rule.Group])
-		switch c.rule.Type {
-		case "int":
-			v, err := strconv.Atoi(raw)
-			if err != nil {
-				if c.rule.Required {
-					out.Missing = append(out.Missing, c.rule.Name)
-				}
-				continue
-			}
-			out.Values[c.rule.Name] = v
-		case "string":
-			if raw == "" && c.rule.Required {
-				out.Missing = append(out.Missing, c.rule.Name)
-				continue
-			}
-			out.Values[c.rule.Name] = raw
+		switch {
+		case !c.rule.Required:
+		case c.optionalIf != nil && c.optionalIf.MatchString(text):
+			out.Absent = append(out.Absent, c.rule.Name)
+		default:
+			out.Missing = append(out.Missing, c.rule.Name)
 		}
 	}
 	return out
+}
+
+// weekHeading opens the panel's weekly block.
+var weekHeading = regexp.MustCompile(`(?i)Current\s*week`)
+
+// renamedSession stands in for a session block under a name nobody has seen.
+const renamedSession = "Some other window\n  16% used\n  Resets 2am (Europe/Copenhagen)\n\n"
+
+// CheckOptionalIf refuses an optional_if that would let a field go absent on a
+// panel that does not prove it. grid is the capture the rules were written
+// against. Apply only consults optional_if when the field itself did not match,
+// so a rule that is too broad looks fine today and hides the next redesign.
+// Each rule is therefore also tried on what such a redesign would look like.
+func (e *Extractor) CheckOptionalIf(grid string) error {
+	week := weekHeading.FindStringIndex(grid)
+	for _, c := range e.compiled {
+		if week == nil && c.rule.Name == "week_pct" {
+			week = c.re.FindStringIndex(grid)
+		}
+	}
+	for _, c := range e.compiled {
+		if c.optionalIf == nil {
+			continue
+		}
+		if week == nil {
+			return fmt.Errorf("field %q: optional_if cannot be checked, because the weekly block was not found", c.rule.Name)
+		}
+		if _, ok := c.value(grid); ok && c.optionalIf.MatchString(grid) {
+			return fmt.Errorf("field %q: optional_if matches this panel although the field is on it", c.rule.Name)
+		}
+		if c.optionalIf.MatchString("") {
+			return fmt.Errorf("field %q: optional_if matches empty text", c.rule.Name)
+		}
+		if c.optionalIf.MatchString(grid[week[0]:]) {
+			return fmt.Errorf("field %q: optional_if matches a capture that lost everything above the weekly block", c.rule.Name)
+		}
+		if c.optionalIf.MatchString(grid[:week[0]] + renamedSession + grid[week[0]:]) {
+			return fmt.Errorf("field %q: optional_if matches a panel with another gauge above the weekly block, which could be this field under a new name", c.rule.Name)
+		}
+	}
+	return nil
+}
+
+// value reads one rule's typed value out of text. A non-numeric int or an
+// empty string counts as no match.
+func (c compiledRule) value(text string) (any, bool) {
+	m := c.re.FindStringSubmatch(text)
+	if m == nil || c.rule.Group >= len(m) {
+		return nil, false
+	}
+	raw := strings.TrimSpace(m[c.rule.Group])
+	switch c.rule.Type {
+	case "int":
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return nil, false
+		}
+		return v, true
+	case "string":
+		if raw == "" {
+			return nil, false
+		}
+		return raw, true
+	}
+	return nil, false
 }
 
 // ParseExtractor unmarshals JSON and validates in one shot.

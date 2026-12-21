@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -382,6 +383,8 @@ func pollDirOnce(ctx context.Context, cfg config.Config, s *store.Store, w io.Wr
 		week := "?"
 		if res.SessionPct != nil {
 			sess = fmt.Sprintf("%d%%", *res.SessionPct)
+		} else if slices.Contains(res.Extracted.Absent, "session_pct") {
+			sess = "none"
 		}
 		if res.WeekPct != nil {
 			week = fmt.Sprintf("%d%%", *res.WeekPct)

@@ -95,6 +95,9 @@ type FieldRule struct {
 	Regex    string `json:"regex"`
 	Group    int    `json:"group"`
 	Required bool   `json:"required"`
+	// OptionalIf marks a required field the panel may legitimately lack;
+	// see usage.FieldRule.OptionalIf. Only the session fields may carry it.
+	OptionalIf string `json:"optional_if,omitempty"`
 }
 
 // SaveExtractorResult is what comes back. Ok=true means the rules

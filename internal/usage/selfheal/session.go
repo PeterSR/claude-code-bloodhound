@@ -232,6 +232,11 @@ func (s *Session) SaveExtractor(req SaveExtractorRequest) SaveExtractorResult {
 	if len(req.Fields) == 0 {
 		return SaveExtractorResult{Error: "no fields provided"}
 	}
+	for _, f := range req.Fields {
+		if f.OptionalIf != "" && !mayBeAbsent[f.Name] {
+			return SaveExtractorResult{Error: fmt.Sprintf("field %q: optional_if is only allowed on the session fields; every other field must always be on the panel", f.Name)}
+		}
+	}
 	ext := &usage.Extractor{
 		Version: usage.ExtractorVersion,
 		Fields:  toUsageFields(req.Fields),
@@ -246,13 +251,29 @@ func (s *Session) SaveExtractor(req SaveExtractorRequest) SaveExtractorResult {
 	if len(got.Missing) > 0 {
 		return SaveExtractorResult{Missing: got.Missing}
 	}
+	if err := ext.CheckOptionalIf(grid); err != nil {
+		return SaveExtractorResult{Error: err.Error() + "; it must match only when the panel is visible from its tab bar down to the weekly block with no gauge in between"}
+	}
 
 	// Also check that every field the *orchestrator was told to extract*
 	// is present and successfully extracted, not just every field the
 	// extractor itself marked required. Belt-and-suspenders for misaligned
-	// orchestrator output.
+	// orchestrator output. A field the panel shows is absent counts as
+	// extracted: its optional_if has already proved it is not there.
+	absent := map[string]bool{}
+	for _, name := range got.Absent {
+		absent[name] = true
+	}
+	optional := map[string]bool{}
+	for _, f := range req.Fields {
+		optional[f.Name] = !f.Required
+	}
 	for _, name := range s.required {
-		if _, ok := got.Values[name]; !ok {
+		// Saved as not required, it would go missing later without a word.
+		if optional[name] {
+			return SaveExtractorResult{Error: fmt.Sprintf("field %q must have required=true", name)}
+		}
+		if _, ok := got.Values[name]; !ok && !absent[name] {
 			return SaveExtractorResult{Missing: append(got.Missing, name)}
 		}
 	}
@@ -273,11 +294,12 @@ func toUsageFields(in []FieldRule) []usage.FieldRule {
 	out := make([]usage.FieldRule, len(in))
 	for i, f := range in {
 		out[i] = usage.FieldRule{
-			Name:     f.Name,
-			Type:     f.Type,
-			Regex:    f.Regex,
-			Group:    f.Group,
-			Required: f.Required,
+			Name:       f.Name,
+			Type:       f.Type,
+			Regex:      f.Regex,
+			Group:      f.Group,
+			Required:   f.Required,
+			OptionalIf: f.OptionalIf,
 		}
 	}
 	return out

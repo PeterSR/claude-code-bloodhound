@@ -130,6 +130,34 @@ type apiWindow struct {
 type apiResponse struct {
 	FiveHour *apiWindow `json:"five_hour"`
 	SevenDay *apiWindow `json:"seven_day"`
+	// Limits lists every limit the account is under. It is how a missing
+	// five_hour is told apart from a moved one: plans without a 5-hour
+	// limit send five_hour null and only weekly entries here. Anything else,
+	// such as an empty list or a kind that is new to us, proves nothing.
+	// Kept raw so that a new shape cannot fail a reading that has both windows.
+	Limits json.RawMessage `json:"limits"`
+}
+
+type apiLimit struct {
+	Kind  string `json:"kind"`
+	Group string `json:"group"`
+}
+
+// hasNoSessionLimit reports whether the response lists the account's limits
+// and every one of them is weekly. An empty list or an entry of an unknown
+// group could be a degraded or renamed response, so it does not count: the
+// session window then stays missing and auto mode reads the panel instead.
+func (ar apiResponse) hasNoSessionLimit() bool {
+	var limits []apiLimit
+	if json.Unmarshal(ar.Limits, &limits) != nil {
+		return false
+	}
+	for _, l := range limits {
+		if l.Group != "weekly" {
+			return false
+		}
+	}
+	return len(limits) > 0
 }
 
 // FetchAPI reads dir's usage from the usage endpoint. Like Fetch it returns
@@ -202,7 +230,13 @@ func FetchAPI(ctx context.Context, opts APIOptions) (Result, error) {
 		return res, fmt.Errorf("decode usage response: %w", err)
 	}
 	res.Extracted = Extracted{Values: map[string]any{}}
-	applyWindow(&res, ar.FiveHour, "session", &res.SessionPct, &res.SessionResetAt, &res.SessionResetRaw)
+	if ar.FiveHour == nil && ar.hasNoSessionLimit() {
+		// Named the way the extractor names the fields it reads, so the
+		// Debug page shows the same thing for either source.
+		res.Extracted.Absent = append(res.Extracted.Absent, "session_pct", "session_reset")
+	} else {
+		applyWindow(&res, ar.FiveHour, "session", &res.SessionPct, &res.SessionResetAt, &res.SessionResetRaw)
+	}
 	applyWindow(&res, ar.SevenDay, "week", &res.WeekPct, &res.WeekResetAt, &res.WeekResetRaw)
 	res.OK = len(res.Extracted.Missing) == 0
 	if !res.OK {

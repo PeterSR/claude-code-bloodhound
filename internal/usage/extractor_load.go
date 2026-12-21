@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 )
@@ -27,6 +28,10 @@ const (
 	OriginUser    ExtractorOrigin = "user"
 	OriginDefault ExtractorOrigin = "default"
 )
+
+// staleExtractorOnce keeps the previous-version warning to one line per
+// process.
+var staleExtractorOnce sync.Once
 
 // LoadExtractor returns the active extractor and where it came from.
 //
@@ -56,9 +61,14 @@ func LoadExtractor() (*Extractor, ExtractorOrigin, error) {
 				if err != nil {
 					return nil, "", fmt.Errorf("parse bundled default extractor: %w", err)
 				}
-				fmt.Fprintf(os.Stderr,
-					"[usage] %s is a previous schema version (%v); using bundled default. The daemon will re-learn on the next extraction miss.\n",
-					userPath, parseErr)
+				// Once per process: when the default extracts cleanly there
+				// is no miss to heal on, the old file stays, and the daemon
+				// would otherwise say this on every poll.
+				staleExtractorOnce.Do(func() {
+					fmt.Fprintf(os.Stderr,
+						"[usage] %s is a previous schema version (%v); using bundled default. The daemon will re-learn on the next extraction miss.\n",
+						userPath, parseErr)
+				})
 				return ex, OriginDefault, nil
 			}
 			return nil, "", fmt.Errorf("user extractor at %s is invalid: %w", userPath, parseErr)

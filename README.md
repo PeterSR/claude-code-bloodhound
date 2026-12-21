@@ -63,6 +63,8 @@ To check that a path still works even when the daemon isn't exercising it, run `
 
 The `/usage` panel is a TUI, and Anthropic ships layout changes without warning. Bloodhound parses it with a regex DSL stored at `$XDG_STATE_HOME/bloodhound/extractors.json`. When the bundled defaults stop matching, the daemon auto-heals: it spawns a second interactive `claude` in its own pty as an orchestrator and hands it four MCP tools (`read_pty`, `send_keys`, `test_regex`, `save_extractor`) to drive a live pty session, re-learn the field positions, and persist a working extractor. Running the orchestrator as a *second interactive* claude rather than `claude -p` means the heal cost lands on your subscription instead of the Agent SDK credit pool. Gated by `extractor_self_heal` in the config (default on). You can also trigger one on demand via the Retrain button on the Debug page or `POST /api/extractor/retrain`. The version number in the file is checked at load time; older files fall back gracefully to the bundled defaults until the next heal.
 
+Some plans have no 5-hour limit, and their panel has no session block. Bloodhound records such a poll as a good reading without a session, but only when the panel or the usage endpoint shows that the limit is not there. A block that was merely missed, or renamed in place, still counts as a failure.
+
 ## Privacy
 
 Bloodhound is local-first. Your data stays on your machine. There is no server today, and the daemon makes no outbound network calls beyond driving the local `claude` binary.

@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/PeterSR/claude-code-bloodhound/main/schema/extractor.schema.json",
-  "version": 2,
-  "generated_at": "2026-04-29T00:00:00Z",
+  "version": 3,
+  "generated_at": "2026-11-02T00:00:00Z",
   "generated_by": "default",
   "fields": [
     {
@@ -9,21 +9,24 @@
       "type": "int",
       "regex": "(?i)Current\\s*session\\b[^%]*?(\\d+)\\s*%\\s*used",
       "group": 1,
-      "required": true
+      "required": true,
+      "optional_if": "(?s)Settings\\s*Status\\s*Config\\s*Usage\\s*Stats[^%]*Current\\s*week"
     },
     {
       "name": "session_reset",
       "type": "string",
       "regex": "(?is)Current\\s*session\\b.*?Rese(?:s|ts?)?\\s*([^(]+?)\\s*\\(",
       "group": 1,
-      "required": true
+      "required": true,
+      "optional_if": "(?s)Settings\\s*Status\\s*Config\\s*Usage\\s*Stats[^%]*Current\\s*week"
     },
     {
       "name": "session_reset_tz",
       "type": "string",
       "regex": "(?is)Current\\s*session\\b.*?Rese(?:s|ts?)?\\s*[^(]+?\\(([^)]+)\\)",
       "group": 1,
-      "required": true
+      "required": true,
+      "optional_if": "(?s)Settings\\s*Status\\s*Config\\s*Usage\\s*Stats[^%]*Current\\s*week"
     },
     {
       "name": "week_pct",
