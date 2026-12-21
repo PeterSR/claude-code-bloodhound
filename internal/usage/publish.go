@@ -53,6 +53,13 @@ func Report(res Result) (report multiaccount.UsageReport, ok bool) {
 		}
 		return rounded
 	}
+	// An empty string is no value, and one would make the whole report invalid.
+	value := func(s *string) *string {
+		if s != nil && *s == "" {
+			return nil
+		}
+		return s
+	}
 	report = multiaccount.UsageReport{
 		Source:    publishSource,
 		FetchedAt: res.FetchedAt.UTC().Format(time.RFC3339Nano),
@@ -64,7 +71,7 @@ func Report(res Result) (report multiaccount.UsageReport, ok bool) {
 			continue
 		}
 		report.Windows[name] = multiaccount.UsageWindow{
-			Utilization: either(w.UtilizationPrecise, w.Utilization), ResetsAt: w.ResetsAt,
+			Utilization: either(w.UtilizationPrecise, w.Utilization), ResetsAt: value(w.ResetsAt),
 		}
 	}
 	var limits []json.RawMessage
@@ -76,7 +83,7 @@ func Report(res Result) (report multiaccount.UsageReport, ok bool) {
 			continue
 		}
 		report.Limits = append(report.Limits, multiaccount.UsageLimit{
-			Kind: l.Kind, ScopeKey: l.ScopeKey, Percent: either(l.PercentPrecise, l.Percent), ResetsAt: l.ResetsAt,
+			Kind: l.Kind, ScopeKey: value(l.ScopeKey), Percent: either(l.PercentPrecise, l.Percent), ResetsAt: value(l.ResetsAt),
 		})
 	}
 	return report, true

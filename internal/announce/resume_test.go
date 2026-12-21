@@ -9,6 +9,7 @@ import (
 
 	ccsock "github.com/PeterSR/claude-code-socket-transport"
 
+	"github.com/PeterSR/claude-code-bloodhound/internal/events"
 	"github.com/PeterSR/claude-code-bloodhound/internal/notify"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 )
@@ -264,5 +265,32 @@ func TestTwoWindowsReopeningTogetherIsOneWakeup(t *testing.T) {
 	}
 	if got := outcomeOf(t, s, ctx, early); got.Outcome != store.WakeupSuperseded {
 		t.Errorf("earlier promise outcome = %q, want %q", got.Outcome, store.WakeupSuperseded)
+	}
+}
+
+func TestAResetOnAnotherAccountWakesNobody(t *testing.T) {
+	s, ctx := announceStore(t)
+	now := time.Now()
+	sess := listening(t, "session-abc12345")
+	gate := onMachine(t, sess)
+	promised(t, s, ctx, sess.SessionID, "session", now.Add(-time.Hour), 3*time.Hour)
+	mine, err := s.AccountForSession(ctx, sess.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		account int64
+		want    int
+	}{{mine + 1, 0}, {mine, 1}} {
+		if _, err := events.AppendTx(ctx, s.DB, now.UnixMilli(), "window.reset", events.Scope{Bucket: "session", Account: c.account}, nil); err != nil {
+			t.Fatal(err)
+		}
+		st, err := Run(ctx, s, Options{Now: now, Sender: &recordingSender{}, Gate: gate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Resumed != c.want {
+			t.Errorf("reset on account %d: woke %d, want %d", c.account, st.Resumed, c.want)
+		}
 	}
 }

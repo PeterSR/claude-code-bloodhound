@@ -3,10 +3,12 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 )
@@ -458,6 +460,76 @@ func TestRun_TwoConfigDirsAttributeToTheirOwnAccounts(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("session %s turn account = %d, want %d", session, got, want)
+		}
+	}
+}
+
+// The same session in two config dirs keeps the turns of the copy that goes on
+// longest, in whichever order they are read.
+func TestRun_KeepsTheLongestCopyOfASession(t *testing.T) {
+	const session = "11111111-1111-1111-1111-111111111111"
+	records := func(n int) []map[string]any {
+		var out []map[string]any
+		for i := range n {
+			out = append(out, assistantRecord(fmt.Sprintf("2026-01-01T00:%02d:00Z", i), fmt.Sprintf("req_%d", i), fmt.Sprintf("msg_%d", i), "claude-x", usageMap(100+i, 10, 0, 0, 0)))
+		}
+		return out
+	}
+	for _, longFirst := range []bool{true, false} {
+		home := t.TempDir()
+		for _, k := range []string{"HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
+			t.Setenv(k, home)
+		}
+		ctx := context.Background()
+		s, err := store.Open(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.DB.Close()
+		dirs := []string{filepath.Join(home, "one"), filepath.Join(home, "two")}
+		file := func(dir string) string { return filepath.Join(dir, "projects", "p", session+".jsonl") }
+		counts := []int{5, 2}
+		if !longFirst {
+			counts = []int{2, 5}
+		}
+		for i, dir := range dirs {
+			mustWriteJSONL(t, file(dir), records(counts[i]))
+		}
+		turns := func(force bool) (n int) {
+			t.Helper()
+			st, err := Run(ctx, s, Options{ConfigDirs: dirs, MinFileSize: 1, Force: force})
+			if err != nil || len(st.Errors) > 0 {
+				t.Fatalf("Run: %v %v", err, st.Errors)
+			}
+			if err := s.DB.QueryRow(`SELECT COUNT(*) FROM turns WHERE session_uuid = ?`, session).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		for _, force := range []bool{false, false, true} {
+			if got := turns(force); got != 5 {
+				t.Errorf("long copy first %v, force %v: %d turns, want 5", longFirst, force, got)
+			}
+		}
+		// The short copy goes on and becomes the longest.
+		short := dirs[0]
+		if longFirst {
+			short = dirs[1]
+		}
+		mustWriteJSONL(t, file(short), records(8))
+		later := time.Now().Add(time.Hour)
+		if err := os.Chtimes(file(short), later, later); err != nil {
+			t.Fatal(err)
+		}
+		if got := turns(false); got != 8 {
+			t.Errorf("after the short copy grew: %d turns, want 8", got)
+		}
+		// With its file gone, the copy that is left is the session.
+		if err := os.Remove(file(short)); err != nil {
+			t.Fatal(err)
+		}
+		if got := turns(true); got != 5 {
+			t.Errorf("after the longest copy was deleted: %d turns, want 5", got)
 		}
 	}
 }

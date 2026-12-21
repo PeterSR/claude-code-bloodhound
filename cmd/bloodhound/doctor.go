@@ -373,7 +373,7 @@ func printDoctorJSON(w io.Writer, rep doctorReport) {
 func init() {
 	doctorCmd.Flags().BoolVar(&doctorJSON, "json", false, "emit JSON instead of human text")
 	doctorCmd.Flags().StringVar(&doctorProjectsDir, "projects-dir", "",
-		"override Claude Code projects dir for the coverage check (default ~/.claude/projects)")
+		"override Claude Code projects dir for the coverage check (default: those of every watched config dir)")
 	rootCmd.AddCommand(doctorCmd)
 }
 

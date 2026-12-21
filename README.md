@@ -43,7 +43,7 @@ A `bloodhound status` subcommand renders one line suitable for Claude Code's sta
 
 ## Several accounts
 
-If you run several Claude Code accounts, each with a config dir of its own, bloodhound watches them all: `~/.claude` and every `~/.claude-<name>`. Each account is polled on its own, and turns, limits and calibration are kept apart by who was signed in when they were spent. Set `claude_dirs` to watch only some of them, or dirs with other names. The first one is the primary account, which the status line and the dashboard show unless told otherwise.
+If you run several Claude Code accounts, each with a config dir of its own, bloodhound watches them all: `~/.claude` and every `~/.claude-<name>`. Each account is polled on its own, and turns, limits and calibration are kept apart by who was signed in when they were spent. Set `claude_dirs` to watch only some of them, or dirs with other names. The first one is the primary account, which the status line and the dashboard show unless told otherwise. Without `claude_dirs` that is the account `~/.claude` leads to, so it changes when `~/.claude` is switched.
 
 Accounts are found as [claude-code-multi-account-spec](https://github.com/PeterSR/claude-code-multi-account-spec) describes them. `~/.claude` may be a link that is switched from one account to another: history is kept under the real directory, so it stays with the account it belongs to. Bloodhound also shares its latest endpoint reading the way that spec describes, so other tools on the machine do not have to spend the endpoint's budget again. The file holds percentages and reset times, never a token.
 

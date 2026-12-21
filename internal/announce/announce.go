@@ -748,14 +748,14 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 	// the whole prefix. The later promise carries it instead.
 	stillShut := map[string]int64{}
 	for _, w := range pending {
-		if w.DueMS > nowMS && !early[w.Bucket] && w.DueMS > stillShut[w.SessionUUID] {
+		if w.DueMS > nowMS && !early[w.ID] && w.DueMS > stillShut[w.SessionUUID] {
 			stillShut[w.SessionUUID] = w.DueMS
 		}
 	}
 
 	var due []store.SessionWakeup
 	for _, w := range pending {
-		if w.DueMS <= nowMS || early[w.Bucket] {
+		if w.DueMS <= nowMS || early[w.ID] {
 			due = append(due, w)
 		}
 	}
@@ -866,15 +866,16 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 	return nil
 }
 
-// earlyResets reports which of the buckets still waiting have already turned
-// over according to the log.
+// earlyResets reports which of the promises, by id, wait for a window that has
+// already turned over according to the log. Another account's window is not the
+// one a session waits for.
 //
 // Best effort by design. The deadline stored on the promise is the primary
 // trigger and needs nothing but a clock; this only brings a wakeup forward
 // when a poll saw the window turn over sooner than the reading that armed it
 // predicted. A failure here means the promise fires on its own deadline
 // instead, which is the answer it would have had anyway.
-func earlyResets(ctx context.Context, s *store.Store, pending []store.SessionWakeup, nowMS int64) map[string]bool {
+func earlyResets(ctx context.Context, s *store.Store, pending []store.SessionWakeup, nowMS int64) map[int64]bool {
 	oldest := int64(0)
 	for _, w := range pending {
 		if w.DueMS > nowMS && (oldest == 0 || w.ArmedMS < oldest) {
@@ -892,10 +893,16 @@ func earlyResets(ctx context.Context, s *store.Store, pending []store.SessionWak
 	if err != nil || len(evs) == 0 {
 		return nil
 	}
-	out := map[string]bool{}
-	for _, e := range evs {
-		if e.Scope.Bucket != "" {
-			out[e.Scope.Bucket] = true
+	out := map[int64]bool{}
+	for _, w := range pending {
+		acct, err := s.AccountForSession(ctx, w.SessionUUID)
+		if err != nil {
+			continue
+		}
+		for _, e := range forAccount(evs, acct) {
+			if e.Scope.Bucket == w.Bucket {
+				out[w.ID] = true
+			}
 		}
 	}
 	return out

@@ -282,3 +282,28 @@ func accountOr1(id int64) int64 {
 	}
 	return id
 }
+
+// SessionSource is the file a session's stored turns were read from.
+type SessionSource struct {
+	PathHash   string
+	Path       string
+	Turns      int
+	LastTurnMS int64
+}
+
+// SessionSource returns where a session's turns came from, with zero Turns for
+// a session that has none, and an empty Path for a file that is not known.
+func (s *Store) SessionSource(ctx context.Context, sessionUUID string) (SessionSource, error) {
+	var src SessionSource
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT t.source_path_hash, COALESCE(f.path, ''),
+		       (SELECT COUNT(*) FROM turns WHERE session_uuid = ?1),
+		       (SELECT MAX(ts_unix_ms) FROM turns WHERE session_uuid = ?1)
+		FROM turns t LEFT JOIN ingested_files f ON f.path_hash = t.source_path_hash
+		WHERE t.session_uuid = ?1 LIMIT 1`, sessionUUID,
+	).Scan(&src.PathHash, &src.Path, &src.Turns, &src.LastTurnMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SessionSource{}, nil
+	}
+	return src, err
+}

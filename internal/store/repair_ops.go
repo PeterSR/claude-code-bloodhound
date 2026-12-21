@@ -119,7 +119,8 @@ func planDedupeHistory(ctx context.Context, q execQuerier, opts RepairOptions) (
 		       input_tokens, output_tokens, cache_read,
 		       cache_create_5m, cache_create_1h,
 		       gap_s, classification, post_compact,
-		       project, source_path_hash
+		       project, source_path_hash,
+		       parent_session_uuid, cwd, account_id
 		FROM turns
 		ORDER BY session_uuid, turn_idx
 	`)
@@ -168,6 +169,7 @@ func planDedupeHistory(ctx context.Context, q execQuerier, opts RepairOptions) (
 			&t.CacheCreate5m, &t.CacheCreate1h,
 			&t.GapS, &t.Classification, &postCompact,
 			&t.Project, &t.SourcePathHash,
+			&t.ParentSessionUUID, &t.Cwd, &t.AccountID,
 		); err != nil {
 			return st, nil, err
 		}
@@ -416,8 +418,9 @@ func replaceSessionTurns(ctx context.Context, tx *sql.Tx, sessionUUID string, tu
 			input_tokens, output_tokens, cache_read,
 			cache_create_5m, cache_create_1h,
 			gap_s, classification, post_compact,
-			project, source_path_hash
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			project, source_path_hash,
+			parent_session_uuid, cwd, account_id
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	`)
 	if err != nil {
 		return err
@@ -435,6 +438,7 @@ func replaceSessionTurns(ctx context.Context, tx *sql.Tx, sessionUUID string, tu
 			t.CacheCreate5m, t.CacheCreate1h,
 			t.GapS, t.Classification, pc,
 			t.Project, t.SourcePathHash,
+			t.ParentSessionUUID, t.Cwd, accountOr1(t.AccountID),
 		); err != nil {
 			return err
 		}

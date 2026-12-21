@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -120,5 +121,20 @@ func TestClaudeConfigDirs_Ordinary(t *testing.T) {
 	}
 	if ClaudeDirKey(def) != def || ClaudeDirKey(filepath.Join(home, "gone")) != filepath.Join(home, "gone") {
 		t.Error("keys of plain dirs are the paths themselves")
+	}
+}
+
+func TestClaudeDirKey_WindowsJunction(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions exist on Windows only")
+	}
+	dir := t.TempDir()
+	real := mkdir(t, filepath.Join(dir, "home"))
+	name := filepath.Join(dir, ".claude-work")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", name, real).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if got, want := ClaudeDirKey(name), ClaudeDirKey(real); got != want {
+		t.Errorf("key %s, want %s", got, want)
 	}
 }

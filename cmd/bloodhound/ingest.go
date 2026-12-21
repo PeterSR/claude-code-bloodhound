@@ -75,6 +75,6 @@ func init() {
 	ingestCmd.Flags().BoolVar(&ingestForce, "force", false, "re-ingest even if mtime is unchanged")
 	ingestCmd.Flags().BoolVar(&ingestJSON, "json", false, "emit JSON stats instead of human text")
 	ingestCmd.Flags().StringVar(&ingestProjectsDir, "projects-dir", "",
-		"override Claude Code projects dir (default ~/.claude/projects)")
+		"read this projects dir only (default: those of every watched config dir)")
 	rootCmd.AddCommand(ingestCmd)
 }

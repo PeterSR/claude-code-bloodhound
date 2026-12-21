@@ -353,9 +353,17 @@ func TestApplyDedupeHistoryCollapsesRenamesPreservesFieldsAndOtherTables(t *test
 	seedRepairFixture(t, s, dir)
 	ctx := context.Background()
 
+	if _, err := s.DB.Exec(`UPDATE turns SET account_id = 2, cwd = '/w', parent_session_uuid = 'parent' WHERE session_uuid = 'sess-gone'`); err != nil {
+		t.Fatal(err)
+	}
+
 	stats, err := s.ApplyDedupeHistory(ctx, RepairOptions{WindowS: 60})
 	if err != nil {
 		t.Fatalf("ApplyDedupeHistory: %v", err)
+	}
+	var kept int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM turns WHERE account_id = 2 AND cwd = '/w' AND parent_session_uuid = 'parent'`).Scan(&kept); err != nil || kept != 2 {
+		t.Errorf("%d turns kept their account, cwd and parent (%v), want 2", kept, err)
 	}
 	if stats.RunsCollapsed != 1 || stats.TurnsRemoved != 2 || stats.SessionsChanged != 1 {
 		t.Fatalf("stats = %+v, want RunsCollapsed=1 TurnsRemoved=2 SessionsChanged=1", stats)

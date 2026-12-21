@@ -195,6 +195,20 @@ func discoverClaudeDirs() ([]string, error) {
 // real path. ~/.claude and ~/.claude-<name> can be links that are switched or
 // renamed, and the files behind them must not change owner when that happens.
 func ClaudeDirKey(dir string) string {
+	if runtime.GOOS == "windows" {
+		// Links to directories are usually junctions there, which EvalSymlinks
+		// does not follow.
+		for range 40 {
+			target, err := os.Readlink(dir)
+			if err != nil {
+				break
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(dir), target)
+			}
+			dir = target
+		}
+	}
 	if real, err := filepath.EvalSymlinks(dir); err == nil {
 		return real
 	}

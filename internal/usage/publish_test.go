@@ -20,6 +20,7 @@ func TestPublish_IsWhatOtherToolsRead(t *testing.T) {
 	    {"kind": "session", "percent": 100, "percent_precise": 99.1, "resets_at": "` + reset + `", "scope": null},
 	    {"kind": "weekly_scoped", "percent": 12, "resets_at": "` + reset + `", "scope": {"model": {}, "surface": null}, "scope_key": "fable"},
 	    {"kind": "weekly_scoped", "percent": 90, "scope": {"surface": "web"}, "scope_key": "x"},
+	    {"kind": "weekly_all", "percent": 61, "resets_at": "", "scope_key": ""},
 	    {"percent": 1}, 7]}`
 	res := Result{OK: true, Source: SourceAPI, FetchedAt: time.Now(), Raw: body, RawFull: body}
 
@@ -27,7 +28,7 @@ func TestPublish_IsWhatOtherToolsRead(t *testing.T) {
 	if !ok || len(r.Windows) != 2 || *r.Windows["five_hour"].Utilization != 99.1 || *r.Windows["seven_day"].Utilization != 61 {
 		t.Fatalf("ok=%v windows=%+v", ok, r.Windows)
 	}
-	if len(r.Limits) != 2 || *r.Limits[0].Percent != 99.1 || r.Limits[1].ScopeKey == nil || *r.Limits[1].ScopeKey != "fable" {
+	if len(r.Limits) != 3 || r.Limits[2].ResetsAt != nil || r.Limits[2].ScopeKey != nil || *r.Limits[0].Percent != 99.1 || r.Limits[1].ScopeKey == nil || *r.Limits[1].ScopeKey != "fable" {
 		t.Errorf("limits: %+v", r.Limits)
 	}
 	if err := Publish("acc", "org", res); err != nil {

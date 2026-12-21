@@ -39,6 +39,8 @@ type Stats struct {
 	FilesSkippedMtime int
 	FilesSkippedSmall int
 	FilesSkippedTrail int
+	// FilesSkippedCopy counts older copies of a session kept in another dir.
+	FilesSkippedCopy int
 	// FilesSkippedBadParent counts subagent files whose containing directory
 	// name didn't look like a session UUID: rather than trust a malformed
 	// directory as a parent link, we skip the file and record why in Errors.
@@ -217,6 +219,25 @@ func ingestFiles(ctx context.Context, s *store.Store, opts Options, files []sess
 			continue
 		}
 
+		// The same session can be in two config dirs: a session copied to
+		// another account, or a copy of a whole dir. The one that goes on
+		// longest is kept, whichever dir is read last.
+		older, err := olderCopy(ctx, s, p, hash, fr)
+		if err != nil {
+			st.Errors = append(st.Errors, fmt.Sprintf("compare %s: %v", p, err))
+			continue
+		}
+		if older {
+			_ = s.RecordIngestedFile(ctx, store.IngestedFileRecord{
+				PathHash:       hash,
+				Path:           p,
+				MTimeUnix:      info.ModTime().Unix(),
+				LastIngestedTS: time.Now().UTC().Format(time.RFC3339),
+			})
+			st.FilesSkippedCopy++
+			continue
+		}
+
 		if err := s.ReplaceSessionData(ctx, store.SessionPersist{
 			SessionUUID:  fr.SessionUUID,
 			Project:      fr.Project,
@@ -245,6 +266,31 @@ func ingestFiles(ctx context.Context, s *store.Store, opts Options, files []sess
 		st.CompactionsAdded += len(fr.Compactions)
 	}
 	return nil
+}
+
+// olderCopy reports whether the stored turns of a session come from another
+// file that still exists and goes on at least as long as this one.
+func olderCopy(ctx context.Context, s *store.Store, path, hash string, fr FileResult) (bool, error) {
+	stored, err := s.SessionSource(ctx, fr.SessionUUID)
+	if err != nil || stored.Turns == 0 || stored.PathHash == hash || stored.Path == "" {
+		return false, err
+	}
+	other, err := os.Stat(stored.Path)
+	if err != nil {
+		return false, nil // moved or deleted: this is the file now
+	}
+	// The path can be an older spelling of this one.
+	if this, err := os.Stat(path); err != nil || os.SameFile(this, other) {
+		return false, nil
+	}
+	var last int64
+	for _, t := range fr.Turns {
+		last = max(last, t.TSUnixMS)
+	}
+	if last != stored.LastTurnMS {
+		return last < stored.LastTurnMS, nil
+	}
+	return len(fr.Turns) <= stored.Turns, nil
 }
 
 // sessionUUIDFromPath derives the session UUID from a JSONL path the
