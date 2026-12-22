@@ -111,6 +111,9 @@ func parseOne(text string, now time.Time) Request {
 	if words[0] == "wake" {
 		req := parseWake(words[1:], now)
 		if req.Verb == VerbWake {
+			if isTime(note, now) {
+				return Request{} // "in 2h - 3h" is a range, and not a note
+			}
 			req.Note, req.NoteCut = CleanNote(note)
 		}
 		return req
@@ -137,6 +140,17 @@ func parseOne(text string, now time.Time) Request {
 		return Request{Verb: VerbNone}
 	}
 	return Request{}
+}
+
+// isTime reports whether a note is nothing but another time.
+func isTime(note string, now time.Time) bool {
+	words := strings.Fields(normalize(note[:min(len(note), 40)]))
+	if len(words) == 0 {
+		return false
+	}
+	_, duration := parseDuration(words)
+	_, clock := parseAt(words, now)
+	return len(note) <= 40 && (duration || clock)
 }
 
 var courtesies = wordSet("ok okay thanks thank you got it noted great perfect good understood cheers bloodhound")
@@ -272,7 +286,7 @@ func parseCancel(words []string) Request {
 var (
 	clockRe    = regexp.MustCompile(`^(\d{1,2})(?::(\d{2}))?(am|pm)?$`)
 	dateRe     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
-	durationRe = regexp.MustCompile(`^(\d{1,5})(?:[.,](\d{1,2}))?(days?|d|hours?|hrs?|h|minutes?|mins?|m)`)
+	durationRe = regexp.MustCompile(`^(?:\d{1,5}(?:[.,]\d{1,2})?|[a-z]+)`)
 	weekdays   = map[string]time.Weekday{
 		"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday,
 		"thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday,
@@ -315,66 +329,112 @@ var (
 		"ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15,
 		"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "ninety": 90,
 	}
-	halfAnHour    = regexp.MustCompile(`\bhalf (?:an? )?hour\b`)
-	quarterHour   = regexp.MustCompile(`\b(?:a )?quarter of an hour\b`)
-	halfBefore    = regexp.MustCompile(`(\S+) and a half (hours?|hrs?|h)\b`)
-	halfAfter     = regexp.MustCompile(`(hours?|hrs?|h) and a half\b`)
+	units = map[string]time.Duration{
+		"d": day, "day": day, "days": day,
+		"h": time.Hour, "hr": time.Hour, "hrs": time.Hour, "hour": time.Hour, "hours": time.Hour,
+		"m": time.Minute, "min": time.Minute, "mins": time.Minute, "minute": time.Minute, "minutes": time.Minute,
+	}
 	bareMinutesRe = regexp.MustCompile(`^[0-5]?\d$`)
+	compoundRe    = regexp.MustCompile(`\b(twenty|thirty|forty|fifty)[ -](one|two|three|four|five|six|seven|eight|nine)\b`)
+	numberUnitRe  = regexp.MustCompile(`(\w)-(days?|hours?|hrs?|minutes?|mins?)\b`)
 )
 
-// durationText writes a duration the way durationRe reads it: "one and a half
-// hours" and "twenty-five minutes" in digits, and without spaces.
-func durationText(words []string) string {
-	s := strings.ReplaceAll(strings.Join(words, " "), "-", " ")
-	s = halfAnHour.ReplaceAllString(s, "30 minutes")
-	s = quarterHour.ReplaceAllString(s, "15 minutes")
-	s = halfBefore.ReplaceAllString(s, "$1 $2 30 minutes")
-	s = halfAfter.ReplaceAllString(s, "$1 30 minutes")
-	var out strings.Builder
-	words = strings.Fields(s)
-	for i := 0; i < len(words); i++ {
-		n, ok := numbers[words[i]]
-		if !ok {
-			out.WriteString(words[i])
-			continue
+const day = 24 * time.Hour
+
+// durationTokens splits a duration into numbers and words, or returns nil when
+// there is anything else in it.
+func durationTokens(words []string) (out []string) {
+	s := strings.Join(words, " ")
+	s = compoundRe.ReplaceAllStringFunc(s, func(m string) string {
+		tens, ones, _ := strings.Cut(strings.ReplaceAll(m, "-", " "), " ")
+		return strconv.Itoa(numbers[tens] + numbers[ones])
+	})
+	s = numberUnitRe.ReplaceAllString(s, "$1 $2") // "90-minute"
+	for s = strings.TrimSpace(s); s != ""; s = strings.TrimSpace(s) {
+		t := durationRe.FindString(s)
+		if t == "" {
+			return nil
 		}
-		if n >= 20 && i+1 < len(words) {
-			if ones := numbers[words[i+1]]; ones > 0 && ones < 10 && len(words[i+1]) > 2 {
-				n += ones
-				i++
+		out, s = append(out, t), s[len(t):]
+	}
+	return out
+}
+
+// number reads "2", "1.5", "1,5" and "two".
+func number(s string) (float64, bool) {
+	if n, ok := numbers[s]; ok {
+		return float64(n), true
+	}
+	if s[0] < '0' || s[0] > '9' {
+		return 0, false
+	}
+	n, err := strconv.ParseFloat(strings.Replace(s, ",", ".", 1), 64)
+	return n, err == nil
+}
+
+// parseDuration reads a list of one number and one unit each, the larger unit
+// first: "2h30m", "one and a half hours", "an hour and 10 minutes". Only after
+// hours can the minutes come without their unit. Anything left over makes all of
+// it not understood, above all a second number.
+func parseDuration(words []string) (d time.Duration, ok bool) {
+	t := durationTokens(words)
+	next := func(want string) bool {
+		w := strings.Fields(want)
+		if len(t) < len(w) || !slices.Equal(t[:len(w)], w) {
+			return false
+		}
+		t = t[len(w):]
+		return true
+	}
+	half := func() bool { return next("half an hour") || next("half a hour") || next("half hour") }
+	last := 2 * day // the unit before
+	for len(t) > 0 {
+		if d > 0 {
+			next("and")
+		}
+		if last == time.Hour && len(t) == 1 && bareMinutesRe.MatchString(t[0]) { // "2h30"
+			n, _ := strconv.Atoi(t[0])
+			return d + time.Duration(n)*time.Minute, true
+		}
+		var part, unit time.Duration
+		switch {
+		case half(), next("a half hour"), next("one half hour"), next("1 half hour"):
+			part, unit = 30*time.Minute, 30*time.Minute
+		case next("a quarter of an hour"), next("quarter of an hour"):
+			part, unit = 15*time.Minute, 30*time.Minute
+		default:
+			if len(t) < 2 {
+				return 0, false
+			}
+			n, ok := number(t[0])
+			if t = t[1:]; !ok {
+				return 0, false
+			}
+			if next("and a half") || next("and half") {
+				n += 0.5
+			}
+			if len(t) == 0 || units[t[0]] == 0 {
+				return 0, false
+			}
+			unit, t = units[t[0]], t[1:]
+			part = time.Duration(n * float64(unit)).Round(time.Second)
+			if (len(t) < 4 || units[t[3]] == 0) && next("and a half") { // not "an hour and a half hour"
+				part += unit / 2
 			}
 		}
-		out.WriteString(strconv.Itoa(n))
+		if unit >= last {
+			return 0, false
+		}
+		d, last = d+part, unit
 	}
-	return out.String()
+	return d, d > 0
 }
 
 func parseIn(words []string, now time.Time) (time.Time, bool) {
-	s := durationText(words)
-	var d, unit time.Duration
-	for s != "" {
-		m := durationRe.FindStringSubmatch(s)
-		if m == nil {
-			if unit != time.Hour || !bareMinutesRe.MatchString(s) { // "2h30"
-				return time.Time{}, false
-			}
-			m = []string{s, s, "", "m"}
-		}
-		n, _ := strconv.Atoi(m[1])
-		part, _ := strconv.ParseFloat("0."+m[2]+"0", 64)
-		unit = time.Minute
-		switch m[3][0] {
-		case 'd':
-			unit = 24 * time.Hour
-		case 'h':
-			unit = time.Hour
-		}
-		d += time.Duration(n)*unit + time.Duration(part*float64(unit)).Round(time.Second)
-		s = strings.TrimPrefix(s[len(m[0]):], "and")
-	}
+	d, ok := parseDuration(words)
 	// To the minute, which is how often anybody looks, and rounded up so that
 	// it is never early.
-	return now.Add(d + time.Minute - 1).Truncate(time.Minute), d > 0
+	return now.Add(d + time.Minute - 1).Truncate(time.Minute), ok
 }
 
 func weekdayOf(w string) (time.Weekday, bool) {
