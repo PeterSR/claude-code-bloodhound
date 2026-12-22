@@ -89,24 +89,13 @@ func (d Desk) Answer(ctx context.Context, sess ccsock.Session, text string) (rep
 	return reply, ok
 }
 
-// window picks one limit window out of a reading, and when it resets. The time
-// is zero when that is not known. A refusal on record names it more exactly than
-// the panel does, and can be newer.
-func window(pool *routes.NowResponse, bucket string, now time.Time) (*routes.NowWindow, time.Time) {
-	win := pool.Session
+// read is what the latest reading says of a window. When that ends, and whether
+// it is full, is for store.WindowNow to say, as it is for wakeups.
+func read(pool *routes.NowResponse, bucket string) *routes.NowWindow {
 	if bucket == budget.BucketWeek {
-		win = pool.Week
+		return pool.Week
 	}
-	var at time.Time
-	if win != nil {
-		at, _ = time.Parse(time.RFC3339, win.ResetTSISO)
-	}
-	if q := pool.Quota; q != nil && q.Refused && q.Bucket == bucket && !at.After(now) {
-		if t, err := time.Parse(time.RFC3339, q.ResetTSISO); err == nil {
-			at = t
-		}
-	}
-	return win, at
+	return pool.Session
 }
 
 // unread reports whether no poll of the account has read its limits yet.
@@ -220,7 +209,7 @@ func (d Desk) noEnd(ctx context.Context, acct store.Account, bucket string, win 
 	if unread(pool) {
 		return fmt.Sprintf("there is no usage reading of %s yet, so it is not known when the %s window resets. Send it again in a few minutes.", name, label), nil
 	}
-	if read, _ := window(pool, bucket, now); read != nil {
+	if read := read(pool, bucket); read != nil {
 		return fmt.Sprintf("the %s window of %s is at %d%%, and it is not known when it resets. It may not have started. Send it again in a few minutes.", label, name, read.Pct), nil
 	}
 	return fmt.Sprintf("the latest usage reading of %s shows no %s limit.", name, label), nil
@@ -322,18 +311,23 @@ func (d Desk) left(ctx context.Context, sess ccsock.Session, now time.Time) (str
 	parts := []string{fmt.Sprintf("Left on %s:", acct.DisplayName())}
 	stale := ""
 	for _, bucket := range []string{budget.BucketSession, budget.BucketWeek} {
-		win, at := window(pool, bucket, now)
+		win := read(pool, bucket)
 		if win == nil {
 			continue
 		}
+		known, err := d.Store.WindowNow(ctx, acct.ID, bucket, now.UnixMilli())
+		if err != nil {
+			return "", false, err
+		}
+		at := time.UnixMilli(known.EndMS)
 		line := fmt.Sprintf("%d%% of the %s window (%d%% used)", max(0, 100-win.Pct), budget.BucketLabel(bucket), win.Pct)
 		switch {
 		case at.After(now):
 			line += fmt.Sprintf(", resets %s (in %s)", whenfmt.Clock(at, now), whenfmt.Dur(at.Sub(now).Milliseconds()))
-		case !at.IsZero():
+		case known.EndMS > 0:
 			line += fmt.Sprintf(", but it has reset since, at %s", whenfmt.Clock(at, now))
 		}
-		if win.CapState == routes.CapRefused {
+		if win.CapState == routes.CapRefused && known.Full && known.Running(now.UnixMilli()) {
 			line += ", requests are being refused"
 		}
 		if win.Stale {

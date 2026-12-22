@@ -146,3 +146,34 @@ func TestSeveralRequestsChangeNothing(t *testing.T) {
 	}
 	has(t, got, "Nothing was changed", "one request per message")
 }
+
+// left goes by the same evidence as wakeups: a refusal counts while its window
+// runs, and not until the end it named when the window was reset before that.
+func TestLeftAfterAnEarlyReset(t *testing.T) {
+	m := newMachine(t, "work")
+	m.session("work", "session-abc12345")
+	now := time.Now().Truncate(time.Second)
+	end, week := now.Add(2*time.Hour), now.Add(80*time.Hour)
+	m.both("work", now.Add(-60*time.Minute), 100, end, 40, week)
+	m.refusal("work", "session", now.Add(-50*time.Minute), end)
+	got, _ := m.at(now.Add(-45*time.Minute), "left")
+	has(t, got, "requests are being refused", end.Format("15:04"))
+
+	zero, forty := 0, 40
+	for i := range 3 {
+		if _, err := m.s.RecordUsage(context.Background(), m.accountID("work"), usage.Result{OK: true, Source: usage.SourceAPI,
+			FetchedAt: now.Add(time.Duration(i-10) * time.Minute), SessionPct: &zero, WeekPct: &forty, WeekResetAt: &week}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ = m.at(now, "left")
+	has(t, got, "100% of the 5h window (0% used).")
+
+	next := now.Add(4*time.Hour + 55*time.Minute)
+	m.both("work", now.Add(-time.Minute), 3, next, 40, week)
+	got, _ = m.at(now, "left")
+	has(t, got, "97% of the 5h window (3% used), resets", next.Format("15:04"))
+	if strings.Contains(got, "refused") {
+		t.Error(got)
+	}
+}
