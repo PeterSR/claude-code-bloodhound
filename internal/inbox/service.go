@@ -100,6 +100,10 @@ type Service struct {
 	quiet  bool   // said that this machine cannot do it
 	faults seldom
 	limits limiter
+	lanes  lanes
+	// ctx is that of all answers, and ends when they take too long at the end.
+	ctx  context.Context
+	stop context.CancelFunc
 }
 
 func (v *Service) logf(format string, args ...any) {
@@ -152,7 +156,13 @@ func (v *Service) Tick(dirs []string) {
 			return
 		}
 		v.pool, v.shown = pool, shown
+		v.ctx, v.stop = context.WithCancel(context.Background())
 		v.logf("sessions of %d account(s) can write to %q", len(dirs), AgentName)
+	}
+	if v.unlisted(accounts) {
+		// Sessions cannot find it any more, and it does not write its entry
+		// again. So it is started again.
+		v.pool.Reconcile(nil)
 	}
 	if v.pool.Len() == 0 {
 		// Nothing of ours is running, so an entry of ours is one that was left
@@ -166,12 +176,32 @@ func (v *Service) Tick(dirs []string) {
 	v.pool.Reconcile([]shim.Spec{{Name: AgentName, CWD: cwd, Status: "idle"}})
 }
 
+// unlisted reports whether the running agent is missing from the list of an
+// account, because somebody deleted its entry.
+func (v *Service) unlisted(accounts []ccsock.Account) bool {
+	socket, err := ccsock.ParseAddress(v.pool.ReplyAddr(AgentName))
+	if err != nil {
+		return false // it is not up yet
+	}
+	for _, a := range accounts {
+		list, err := ccsock.ListSessionsIn([]ccsock.Account{a})
+		if err == nil && !slices.ContainsFunc(list, func(s ccsock.Session) bool { return s.SocketPath == socket }) {
+			return true
+		}
+	}
+	return false
+}
+
 // Close takes the agent away. It returns when the last message is answered.
 func (v *Service) Close() {
 	if v.pool == nil {
 		return
 	}
 	v.pool.Close()
+	late := time.AfterFunc(closeTimeout, v.stop)
+	v.lanes.running.Wait()
+	late.Stop()
+	v.stop()
 	v.pool, v.shown = nil, ""
 	v.logf("sessions can no longer write to %q", AgentName)
 }
@@ -180,7 +210,56 @@ func (v *Service) Close() {
 // has a context of its own, so that a daemon that is stopping still answers.
 const answerTimeout = 20 * time.Second
 
-// onMessage runs while the pool is open: closing it waits for this to return.
+// closeTimeout is how long the answers that are left at the end may take
+// together. A session that got none asks again.
+const closeTimeout = 10 * time.Second
+
+// atOnce is how many senders are answered at the same time. An answer to a
+// session that is stopped takes until its timeout, and must not keep the others
+// waiting.
+const atOnce = 4
+
+// lanes runs jobs side by side, at most atOnce of them, and those of one sender
+// one after the other in the order they came.
+type lanes struct {
+	mu      sync.Mutex
+	waiting map[string][]func() // by sender, there while a goroutine works on it
+	slots   chan struct{}
+	running sync.WaitGroup
+}
+
+func (l *lanes) do(sender string, job func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.waiting == nil {
+		l.waiting, l.slots = map[string][]func(){}, make(chan struct{}, atOnce)
+	}
+	jobs, busy := l.waiting[sender]
+	l.waiting[sender] = append(jobs, job)
+	if !busy {
+		l.running.Go(func() { l.work(sender) })
+	}
+}
+
+func (l *lanes) work(sender string) {
+	for {
+		l.mu.Lock()
+		jobs := l.waiting[sender]
+		if len(jobs) == 0 {
+			delete(l.waiting, sender)
+			l.mu.Unlock()
+			return
+		}
+		l.waiting[sender] = jobs[1:]
+		l.mu.Unlock()
+		l.slots <- struct{}{}
+		jobs[0]()
+		<-l.slots
+	}
+}
+
+// onMessage runs while the pool is open, one message at a time. Close waits for
+// the answers.
 func (v *Service) onMessage(m shim.Inbound) {
 	verb := Parse(m.Body, time.Now()).Verb
 	if verb == VerbNone || strings.HasPrefix(strings.TrimSpace(m.Body), "[Cross-session ") {
@@ -190,7 +269,14 @@ func (v *Service) onMessage(m shim.Inbound) {
 	if verdict == limitSilent {
 		return
 	}
+	from := v.pool.ReplyAddr(AgentName)
+	v.lanes.do(m.FromSocket, func() { v.answer(m, verb, verdict, from) })
+}
 
+func (v *Service) answer(m shim.Inbound, verb Verb, verdict limitVerdict, from string) {
+	if v.ctx.Err() != nil {
+		return
+	}
 	sess, err := Identify(m.FromSocket)
 	for try := 0; errors.Is(err, ErrUnknownSender) && try < 3; try++ {
 		// Claude Code may be rewriting the entry this very moment.
@@ -202,7 +288,7 @@ func (v *Service) onMessage(m shim.Inbound) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), answerTimeout)
+	ctx, cancel := context.WithTimeout(v.ctx, answerTimeout)
 	defer cancel()
 	var reply string
 	if verdict == limitTell {
@@ -215,7 +301,7 @@ func (v *Service) onMessage(m shim.Inbound) {
 			reply += fmt.Sprintf("\nMessages that are not understood get no more answers for up to %d minutes. The lines above still do.", int(limitWindow.Minutes()))
 		}
 	}
-	if err := notify.New().Reply(ctx, sess, v.pool.ReplyAddr(AgentName), reply+"\nNo answer is needed."); err != nil {
+	if err := notify.New().Reply(ctx, sess, from, reply+"\nNo answer is needed."); err != nil {
 		v.logf("answer to session %s: %v", short(sess.SessionID), err)
 	}
 }
