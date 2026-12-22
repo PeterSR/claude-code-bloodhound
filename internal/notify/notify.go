@@ -101,8 +101,9 @@ func (s *Sender) c() *ccsock.Client {
 
 // Sessions lists the registered sessions of every config dir bloodhound
 // watches, each process once, without bloodhound's own entry (see package
-// inbox). Every Claude Code account has a registry of its own. A registry that cannot be read costs its own sessions only, unless there
-// are none from the others either.
+// inbox). Every Claude Code account has a registry of its own. A registry that
+// cannot be read costs its own sessions only, unless there are none from the
+// others either.
 func Sessions() ([]ccsock.Session, error) {
 	cfg, err := config.Load()
 	if err != nil {
