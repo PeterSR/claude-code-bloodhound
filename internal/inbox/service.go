@@ -95,12 +95,17 @@ type Service struct {
 	// exe overrides the program to run as the agent. Tests set it.
 	exe string
 
-	pool   *shim.Pool
-	shown  string // the accounts pool was made for
-	quiet  bool   // said that this machine cannot do it
-	faults seldom
-	limits limiter
-	lanes  lanes
+	pool  *shim.Pool
+	shown string // the accounts pool was made for
+	quiet bool   // said that this machine cannot do it
+	// listed are the accounts that have listed the agent at socket. unusable are
+	// those the log already names as not showing it.
+	socket   string
+	listed   map[string]bool
+	unusable map[string]bool
+	faults   seldom
+	limits   limiter
+	lanes    lanes
 	// ctx is that of all answers, and ends when they take too long at the end.
 	ctx  context.Context
 	stop context.CancelFunc
@@ -111,7 +116,8 @@ func (v *Service) logf(format string, args ...any) {
 }
 
 // Tick makes the agent visible in exactly these config dirs, and starts it
-// again if it is gone. No dirs means nowhere.
+// again if it is gone. No dirs means nowhere. One that does not exist is left
+// out until it does.
 func (v *Service) Tick(dirs []string) {
 	if runtime.GOOS == "windows" {
 		if len(dirs) > 0 && !v.quiet {
@@ -120,6 +126,14 @@ func (v *Service) Tick(dirs []string) {
 		}
 		return
 	}
+	dirs = slices.DeleteFunc(slices.Clone(dirs), func(d string) bool {
+		_, err := os.Stat(d)
+		if errors.Is(err, os.ErrNotExist) {
+			v.cannotUse(config.ClaudeDirKey(d), "it does not exist")
+			return true
+		}
+		return false
+	})
 	accounts := make([]ccsock.Account, len(dirs))
 	keys := make([]string, len(dirs))
 	for i, d := range dirs {
@@ -176,20 +190,43 @@ func (v *Service) Tick(dirs []string) {
 	v.pool.Reconcile([]shim.Spec{{Name: AgentName, CWD: cwd, Status: "idle"}})
 }
 
-// unlisted reports whether the running agent is missing from the list of an
-// account, because somebody deleted its entry.
+// cannotUse logs once that sessions of an account do not find the agent.
+func (v *Service) cannotUse(dir, why string) {
+	if v.unusable[dir] {
+		return
+	}
+	if v.unusable == nil {
+		v.unusable = map[string]bool{}
+	}
+	v.unusable[dir] = true
+	v.logf("sessions of %s cannot write to %q: %s", dir, AgentName, why)
+}
+
+// unlisted reports whether an account that listed the running agent does not any
+// more, because somebody deleted its entry. In an account that never did, the
+// entry could not be written, and starting the agent again changes nothing.
 func (v *Service) unlisted(accounts []ccsock.Account) bool {
 	socket, err := ccsock.ParseAddress(v.pool.ReplyAddr(AgentName))
 	if err != nil {
 		return false // it is not up yet
 	}
+	if socket != v.socket {
+		v.socket, v.listed = socket, map[string]bool{}
+	}
+	gone := false
 	for _, a := range accounts {
 		list, err := ccsock.ListSessionsIn([]ccsock.Account{a})
-		if err == nil && !slices.ContainsFunc(list, func(s ccsock.Session) bool { return s.SocketPath == socket }) {
-			return true
+		switch {
+		case slices.ContainsFunc(list, func(s ccsock.Session) bool { return s.SocketPath == socket }):
+			v.listed[a.ConfigDir] = true
+			delete(v.unusable, a.ConfigDir)
+		case !v.listed[a.ConfigDir]:
+			v.cannotUse(a.ConfigDir, "its entry could not be written there")
+		case err == nil:
+			gone = true
 		}
 	}
-	return false
+	return gone
 }
 
 // Close takes the agent away. It returns when the last message is answered.
@@ -261,12 +298,21 @@ func (l *lanes) work(sender string) {
 // onMessage runs while the pool is open, one message at a time. Close waits for
 // the answers.
 func (v *Service) onMessage(m shim.Inbound) {
+	// No more is read of it, and it can wait here for a while. The copy lets go
+	// of the rest.
+	m.Body = strings.Clone(m.Body[:min(len(m.Body), maxRead)])
 	verb := Parse(m.Body, time.Now()).Verb
 	if verb == VerbNone || strings.HasPrefix(strings.TrimSpace(m.Body), "[Cross-session ") {
 		return // a courtesy, or a notice Claude Code wrote itself
 	}
-	verdict := v.limits.take(m.FromSocket, verb == VerbUnknown, time.Now())
-	if verdict == limitSilent {
+	sender := m.FromSocket
+	if !v.limits.knows(sender) {
+		if _, err := Identify(sender); err != nil {
+			sender = nobody
+		}
+	}
+	verdict := v.limits.take(sender, verb == VerbUnknown && sender != nobody, time.Now())
+	if verdict == limitSilent || verdict == limitTell && sender == nobody {
 		return
 	}
 	from := v.pool.ReplyAddr(AgentName)
@@ -363,8 +409,12 @@ const (
 	limitWindow = 10 * time.Minute
 	maxUnknown  = 3
 	maxAnswers  = 20
-	maxSenders  = 1000
 )
+
+// nobody is the sender of every message whose address is not that of a running
+// session. Anybody can make up addresses, so they share one limit, and take
+// nothing from the sessions there are.
+const nobody = ""
 
 type limitVerdict int
 
@@ -386,6 +436,13 @@ type senderLimit struct {
 	told             bool
 }
 
+// knows reports whether sender has been counted by itself lately.
+func (l *limiter) knows(sender string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.senders[sender] != nil
+}
+
 // take counts one message and says what to do with it.
 func (l *limiter) take(sender string, unknown bool, now time.Time) limitVerdict {
 	l.mu.Lock()
@@ -397,9 +454,6 @@ func (l *limiter) take(sender string, unknown bool, now time.Time) limitVerdict 
 	}
 	s := l.senders[sender]
 	if s == nil {
-		if len(l.senders) >= maxSenders {
-			return limitSilent
-		}
 		if l.senders == nil {
 			l.senders = map[string]*senderLimit{}
 		}

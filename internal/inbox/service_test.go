@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -631,20 +632,98 @@ func TestASenderWhoseEntryIsBeingRewritten(t *testing.T) {
 	has(t, c.next(), "Nothing is waiting")
 }
 
-func TestTheNumberOfSendersIsBounded(t *testing.T) {
-	var l limiter
-	now := time.Now()
-	for i := range maxSenders {
-		if v := l.take(strconv.Itoa(i), false, now); v != limitAnswer {
-			t.Fatalf("sender %d: %v", i, v)
+func TestInventedSendersShareOneLimit(t *testing.T) {
+	m := newMachine(t, "work")
+	m.tick("work")
+	c := m.session("work", "session-abc12345")
+	huge := "list " + strings.Repeat("x", 1<<20)
+	for i := range 1200 {
+		m.svc.onMessage(shim.Inbound{Body: huge, FromSocket: filepath.Join(m.home, strconv.Itoa(i)+".sock")})
+	}
+	m.svc.limits.mu.Lock()
+	senders := len(m.svc.limits.senders)
+	m.svc.limits.mu.Unlock()
+	if senders != 1 {
+		t.Errorf("%d senders are counted", senders)
+	}
+	c.nothingWaiting()
+	m.svc.lanes.running.Wait()
+	if n := strings.Count(m.log.String(), "ignored a message"); n > maxAnswers {
+		t.Errorf("%d lines in the log", n)
+	}
+}
+
+// What waits for its answer is no more than what is read of it.
+func TestOnlyWhatIsReadOfAMessageIsKept(t *testing.T) {
+	m := newMachine(t, "work")
+	m.tick("work")
+	c := m.session("work", "session-abc12345")
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for range atOnce { // nothing is answered until these are free
+		m.svc.lanes.do("busy", func() {})
+	}
+	m.svc.lanes.running.Wait()
+	for range atOnce {
+		m.svc.lanes.slots <- struct{}{}
+	}
+	for range maxAnswers - 1 {
+		m.svc.onMessage(shim.Inbound{Body: "list" + strings.Repeat(" ", 1<<20), FromSocket: c.socket})
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	for range atOnce {
+		<-m.svc.lanes.slots
+	}
+	if grown := int64(after.HeapAlloc) - int64(before.HeapAlloc); grown > 4<<20 {
+		t.Errorf("%d MB are kept", grown>>20)
+	}
+	m.svc.lanes.running.Wait()
+}
+
+// An account that cannot show the agent must not take it from the others.
+func TestAnAccountThatCannotBeUsedStopsNothing(t *testing.T) {
+	m := newMachine(t, "work", "locked")
+	locked := filepath.Join(m.dir("locked"), "sessions")
+	if err := os.MkdirAll(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(locked, 0o700)
+	if f, err := os.Create(filepath.Join(locked, "x")); err == nil {
+		f.Close()
+		t.Skip("this user can write everywhere")
+	}
+	c := m.session("work", "session-abc12345")
+	pids := map[int]bool{}
+	for range 8 {
+		m.tick("work", "locked", "gone")
+		time.Sleep(150 * time.Millisecond)
+		if a, ok := c.agent(); ok {
+			pids[a.PID] = true
 		}
 	}
-	if v := l.take("one more", false, now); v != limitSilent || len(l.senders) != maxSenders {
-		t.Errorf("one more: %v, %d senders", v, len(l.senders))
+	if len(pids) != 1 {
+		t.Errorf("%d agents, want 1", len(pids))
 	}
-	if v := l.take("one more", false, now.Add(limitWindow)); v != limitAnswer || len(l.senders) != 1 {
-		t.Errorf("later: %v, %d senders", v, len(l.senders))
+	for _, name := range []string{"locked", "gone"} {
+		if n := strings.Count(m.log.String(), m.dir(name)+" cannot write"); n != 1 {
+			t.Errorf("%s is logged %d times:\n%s", name, n, m.log.String())
+		}
 	}
+	// One that is made later is served from then on.
+	if err := os.MkdirAll(filepath.Join(m.dir("gone"), "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	late := m.session("gone", "session-def12345")
+	eventually(t, "the agent in the new account", func() bool {
+		m.tick("work", "locked", "gone")
+		_, ok := late.agent()
+		return ok
+	})
 }
 
 func TestTheSameFaultIsLoggedOnceAnHour(t *testing.T) {
