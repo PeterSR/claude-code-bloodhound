@@ -93,6 +93,13 @@ type Config struct {
 	// excluded entirely. Defaults to 24h.
 	RecentSessionWindowS int `json:"recent_session_window_s"`
 
+	// SessionInbox shows bloodhound as an agent named "bloodhound" to the
+	// sessions of every watched account, so that they can send it requests such
+	// as "wake me on reset" with SendMessage. Read on every tick, so it can be
+	// switched without a restart. Default true: it never speaks first and
+	// costs nothing until a session writes to it.
+	SessionInbox bool `json:"session_inbox"`
+
 	// UsageSource picks where /usage readings come from.
 	//   "auto" (default): the OAuth usage endpoint the /usage panel
 	//      renders from, falling back to driving the panel in a pty when
@@ -180,6 +187,7 @@ func Default() Config {
 		StaleAfterS:             600,
 		ActiveSessionThresholdS: 1800,
 		RecentSessionWindowS:    86400,
+		SessionInbox:            true,
 		UsageSource:             "auto",
 		ExtractorSelfHeal:       true,
 		SelfHealMode:            SelfHealModeInteractive,

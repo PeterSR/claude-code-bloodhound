@@ -49,6 +49,34 @@ Accounts are found as [claude-code-multi-account-spec](https://github.com/PeterS
 
 `bloodhound doctor` lists the dirs it watches and who is signed in to each.
 
+## Asking bloodhound from a session
+
+While the daemon runs, every Claude Code session of a watched account sees an agent named `bloodhound` in its agent list, and can write to it with the SendMessage tool it already has. So you can tell a session "ask bloodhound to wake you when the limit resets, then go on with the migration", and it can.
+
+| Message | What it does |
+|---|---|
+| `wake me on reset` | writes to this session again when its 5-hour window reopens |
+| `wake me on week reset` | the same for the weekly window |
+| `wake me at 15:30`, `wake me tomorrow 9:00`, `wake me at fri 15:30`, `wake me in 2h30m` | at a time on this machine's clock, at most 14 days ahead and up to a minute late |
+| `list` | what is waiting for this session |
+| `cancel`, `cancel 5h`, `cancel week`, `cancel 12` | drops all of it, or one |
+| `left` | how much of the limits is left, and when they reset |
+| `help` | these lines |
+
+A wakeup can carry a note after a colon, which comes back with it: `wake me on reset: continue with the migration`. It is quoted as the session's own words, on one line and at most 500 characters.
+
+Every request gets an answer: what was noted, for which account and window, and when it is due, or why not. The words are a fixed list, not a model: a message with any other word in it changes nothing and gets the help. The window does not have to be used up when a session asks, because a session that is out of quota cannot send a message any more.
+
+- **For itself only.** Who asks is read from the socket a message came from, and the account is the one that session is signed in to at that moment. No message can name another session.
+- **One wakeup per window.** If a project has bloodhound promise wakeups (`wakeup.mode`, below) and the session asks as well, that is one wakeup with both the reason and the note. A request needs no project setting, and the twelve-hour limit on promises does not apply to it.
+- **Late rather than never.** A request is still delivered up to a day late, for example when the laptop was closed. It also waits while another window refuses requests: a turn that is refused would only use up the wakeup.
+- **No chatter.** Bloodhound answers only the session that wrote, says nothing to "thanks", and stops answering a sender for ten minutes after 20 messages.
+- **Restarts.** What was noted is in the database. If there is no answer, the daemon was just being restarted: send it again, asking twice is still one wakeup.
+
+Agents that cannot send messages can use the same words from their shell: `bloodhound wakeups request wake me on reset`. Set `session_inbox` to `false` in `config.json` to take the agent out of the lists; the command keeps working. Native Windows has no messages between sessions, so there is no agent there and nothing can be delivered.
+
+This relies on how Claude Code sessions talk to each other, which is not a public interface and can change with any release. It needs Claude Code 2.1.224 or later.
+
 ## Attribution
 
 `/usage` tells you 42% of the 5-hour window is gone; it does not tell you which of the four Claude Code windows you have open spent it. Bloodhound works that out.
@@ -209,6 +237,8 @@ that is constraining it, and when that window reopens bloodhound writes to it
 again. Promises are only made for resets within twelve hours, so a weekly
 window normally gets neither - "I will write to you on Thursday" is a calendar
 entry, not a resumption. `bloodhound wakeups` shows the promises outstanding.
+A session can also [ask for a wakeup itself](#asking-bloodhound-from-a-session),
+which needs none of these settings; `resume_message` is not used for that one.
 
 `pressure` is wording only. A limit that stops every session on the machine is
 not something a directory switches off, so the only question is what the
@@ -224,8 +254,8 @@ or fails while rendering, never silences anything: it is reported by
 `bloodhound project show` and `bloodhound doctor`, and the built-in wording
 goes out in its place.
 
-Except for `cache_nudge` and a promised wakeup, bloodhound only ever speaks
-into a session that is already mid-turn. Delivering to one sitting at its
+Except for `cache_nudge` and a wakeup that was promised or asked for,
+bloodhound only ever speaks into a session that is already mid-turn. Delivering to one sitting at its
 prompt would start a turn it was not going to take, and if its cache had gone
 cold that turn re-pays the whole conversation prefix before reading a word,
 charged to the very budget the warning was about. The two exceptions are the
@@ -252,7 +282,7 @@ a field the other does not have.
 
 This is a tool for monitoring Claude Code, and - fittingly - Claude Code has been used to build it. The Go and TypeScript here are vetted by a human, but parts of the implementation, scaffolding, and copy were drafted with AI assistance.
 
-It's also **alpha software**. Expect rough edges: things may misclassify, the schema may change, your local DB may need to be wiped between releases, and the bundled `/usage` extractor will break the next time Anthropic redesigns the panel. The daemon's self-heal usually catches that on the first failed poll; if it can't, the Debug page has a manual Retrain button. It does not modify your Claude Code installation, your JSONL session files, or anything outside its own state directory - but treat the numbers as informational, not as a substitute for Anthropic's own billing.
+It's also **alpha software**. Expect rough edges: things may misclassify, the schema may change, your local DB may need to be wiped between releases, and the bundled `/usage` extractor will break the next time Anthropic redesigns the panel. The daemon's self-heal usually catches that on the first failed poll; if it can't, the Debug page has a manual Retrain button. It does not modify your Claude Code installation or your JSONL session files. Outside its own directories it writes the usage readings it shares and, while `session_inbox` is on, one entry per account in Claude Code's list of running sessions, which it removes again. But treat the numbers as informational, not as a substitute for Anthropic's own billing.
 
 Bloodhound is not affiliated with or endorsed by Anthropic.
 

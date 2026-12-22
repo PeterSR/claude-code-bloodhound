@@ -84,6 +84,11 @@
       "default": 86400,
       "description": "How far back the Now page's recent-sessions panel looks."
     },
+    "session_inbox": {
+      "type": "boolean",
+      "default": true,
+      "description": "Show bloodhound as an agent named \"bloodhound\" in the agent list of every watched account's sessions, so a session can send it \"wake me on reset\", \"list\", \"cancel\", \"left\" or \"help\". It only ever answers the session that wrote. Off, sessions can still use `bloodhound wakeups request` from a shell. Takes effect within seconds, without a restart. Not available on Windows."
+    },
     "usage_source": {
       "type": "string",
       "enum": [

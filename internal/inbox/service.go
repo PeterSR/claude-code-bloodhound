@@ -1,0 +1,294 @@
+package inbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	ccsock "github.com/PeterSR/claude-code-socket-transport"
+	"github.com/PeterSR/claude-code-socket-transport/shim"
+
+	"github.com/PeterSR/claude-code-bloodhound/internal/config"
+	"github.com/PeterSR/claude-code-bloodhound/internal/notify"
+	"github.com/PeterSR/claude-code-bloodhound/internal/store"
+)
+
+// AgentName is what sessions see and write to.
+const AgentName = notify.FromName
+
+// shimCommand is the hidden command line of the process behind the agent. The
+// daemon starts it from the path it was itself started from, which can hold a
+// newer version by then, so neither the word nor its arguments may change.
+const shimCommand = "__inbox-shim"
+
+// RunShim runs this process as the agent if args, without the program name, say
+// so, and reports whether they did.
+func RunShim(args []string) (bool, error) {
+	if len(args) != 3 || args[0] != shimCommand {
+		return false, nil
+	}
+	return true, shim.Run(args[1], args[2], os.Stdin, os.Stdout)
+}
+
+var (
+	// ErrUnknownSender means that no session that is running bound the socket.
+	ErrUnknownSender = errors.New("no running session has that socket")
+	// ErrAmbiguousSender means that it cannot be told which session it is.
+	ErrAmbiguousSender = errors.New("several sessions have that socket")
+	// ErrNotASession means that another program registered the socket.
+	ErrNotASession = errors.New("the sender is not a Claude Code session")
+)
+
+// Identify returns the session that bound a socket.
+//
+// The socket path has to be in the registry of a watched account, in an entry
+// of the process that runs under its pid now. Anything short of exactly one such
+// session is an error, because the answer decides whose wakeups are touched.
+func Identify(socket string) (ccsock.Session, error) {
+	if socket == "" {
+		return ccsock.Session{}, ErrUnknownSender
+	}
+	sessions, err := notify.Sessions()
+	if err != nil {
+		return ccsock.Session{}, err
+	}
+	var found []ccsock.Session
+	for _, s := range sessions {
+		if s.SocketPath != socket {
+			continue
+		}
+		if shim.IsShim(s) {
+			return ccsock.Session{}, ErrNotASession
+		}
+		if s.SessionID == "" || !s.Running() {
+			continue
+		}
+		if tok, err := ccsock.ProcessStartToken(s.PID); err == nil && s.ProcStart != "" && !s.MatchesProcess(tok) {
+			continue // left by an earlier process with this pid
+		}
+		found = append(found, s)
+	}
+	switch len(found) {
+	case 0:
+		return ccsock.Session{}, ErrUnknownSender
+	case 1:
+		return found[0], nil
+	}
+	return ccsock.Session{}, ErrAmbiguousSender
+}
+
+// Service shows bloodhound to the sessions of the watched accounts and answers
+// what they send. Tick and Close are called from one goroutine.
+type Service struct {
+	Store *store.Store
+	Log   io.Writer
+
+	// exe overrides the program to run as the agent. Tests set it.
+	exe string
+
+	pool   *shim.Pool
+	shown  string // the accounts pool was made for
+	quiet  bool   // said that this machine cannot do it
+	limits limiter
+}
+
+func (v *Service) logf(format string, args ...any) {
+	fmt.Fprintf(v.Log, "[daemon] inbox: "+format+"\n", args...)
+}
+
+// Tick makes the agent visible in exactly these config dirs, and starts it
+// again if it is gone. No dirs means nowhere.
+func (v *Service) Tick(dirs []string) {
+	if runtime.GOOS == "windows" {
+		if len(dirs) > 0 && !v.quiet {
+			v.quiet = true
+			v.logf("sessions cannot write to bloodhound on Windows; `bloodhound wakeups request` works from a shell")
+		}
+		return
+	}
+	accounts := make([]ccsock.Account, len(dirs))
+	keys := make([]string, len(dirs))
+	for i, d := range dirs {
+		// The real directory, so that an account keeps its entry when ~/.claude
+		// is switched to another one.
+		keys[i] = config.ClaudeDirKey(d)
+		accounts[i] = ccsock.Account{ConfigDir: keys[i]}
+	}
+	// The order changes when ~/.claude is switched, and does not matter here.
+	slices.Sort(keys)
+	shown := strings.Join(keys, "\n")
+	if shown != v.shown || len(dirs) == 0 {
+		v.Close()
+	}
+	if len(dirs) == 0 {
+		return
+	}
+	if v.pool == nil {
+		pool, err := shim.NewPool(shim.Options{
+			Exe:       v.exe,
+			Args:      func(name, cwd string) []string { return []string{shimCommand, name, cwd} },
+			Accounts:  accounts,
+			Max:       1,
+			Log:       slog.New(slog.NewTextHandler(prefixWriter{v}, nil)),
+			Stderr:    prefixWriter{v},
+			OnMessage: v.onMessage,
+			// A receipt says that an answer was held or refused by its reader.
+			// There is nothing to do about it, and answering one could go on
+			// forever.
+			OnReceipt: nil,
+		})
+		if err != nil {
+			v.logf("sessions cannot write to bloodhound: %v", err)
+			return
+		}
+		v.pool, v.shown = pool, shown
+		v.logf("sessions of %d account(s) can write to %q", len(dirs), AgentName)
+	}
+	if v.pool.Len() == 0 {
+		// Nothing of ours is running, so an entry of ours is one that was left
+		// behind by a process that was killed.
+		shim.SweepIn(accounts)
+	}
+	cwd, err := config.StateDir()
+	if err != nil {
+		cwd = ""
+	}
+	v.pool.Reconcile([]shim.Spec{{Name: AgentName, CWD: cwd, Status: "idle"}})
+}
+
+// Close takes the agent away. It returns when the last message is answered.
+func (v *Service) Close() {
+	if v.pool == nil {
+		return
+	}
+	v.pool.Close()
+	v.pool, v.shown = nil, ""
+	v.logf("sessions can no longer write to %q", AgentName)
+}
+
+// answerTimeout bounds one answer, from finding out who asked to sending it. It
+// has a context of its own, so that a daemon that is stopping still answers.
+const answerTimeout = 20 * time.Second
+
+// onMessage runs while the pool is open: closing it waits for this to return.
+func (v *Service) onMessage(m shim.Inbound) {
+	verb := Parse(m.Body, time.Now()).Verb
+	if verb == VerbNone || strings.HasPrefix(strings.TrimSpace(m.Body), "[Cross-session ") {
+		return // a courtesy, or a notice Claude Code wrote itself
+	}
+	verdict := v.limits.take(m.FromSocket, verb == VerbUnknown, time.Now())
+	if verdict == limitSilent {
+		return
+	}
+
+	sess, err := Identify(m.FromSocket)
+	for try := 0; errors.Is(err, ErrUnknownSender) && try < 3; try++ {
+		// Claude Code may be rewriting the entry this very moment.
+		time.Sleep(150 * time.Millisecond)
+		sess, err = Identify(m.FromSocket)
+	}
+	if err != nil {
+		v.logf("ignored a message: %v", err)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), answerTimeout)
+	defer cancel()
+	var reply string
+	if verdict == limitTell {
+		reply = fmt.Sprintf("Too many messages from this session. Bloodhound does not answer it for the next %d minutes. Nothing was changed by this one.", int(limitWindow.Minutes()))
+	} else {
+		var ok bool
+		reply, ok = Desk{Store: v.Store}.Answer(ctx, sess, m.Body)
+		v.logf("session %s: %s, done=%v", short(sess.SessionID), verb, ok)
+	}
+	if err := notify.New().Reply(ctx, sess, v.pool.ReplyAddr(AgentName), reply+"\nNo answer is needed."); err != nil {
+		v.logf("answer to session %s: %v", short(sess.SessionID), err)
+	}
+}
+
+func (v Verb) String() string {
+	return [...]string{"not understood", "help", "wake", "list", "cancel", "left", "courtesy"}[v]
+}
+
+func short(id string) string { return id[:min(8, len(id))] }
+
+// prefixWriter puts what the pool and its process report into the daemon log.
+type prefixWriter struct{ v *Service }
+
+func (p prefixWriter) Write(b []byte) (int, error) {
+	p.v.logf("%s", strings.TrimSpace(string(b)))
+	return len(b), nil
+}
+
+// What a sender may cause in limitWindow. Two agents that keep answering each
+// other are stopped by the first number, a script gone wrong by the second.
+const (
+	limitWindow = 10 * time.Minute
+	maxUnknown  = 3
+	maxAnswers  = 20
+	maxSenders  = 1000
+)
+
+type limitVerdict int
+
+const (
+	limitAnswer limitVerdict = iota
+	limitTell                // say once that no more answers come
+	limitSilent
+)
+
+type limiter struct {
+	mu      sync.Mutex
+	senders map[string]*senderLimit
+}
+
+type senderLimit struct {
+	since            time.Time
+	answers, unknown int
+	told             bool
+}
+
+// take counts one message and says what to do with it.
+func (l *limiter) take(sender string, unknown bool, now time.Time) limitVerdict {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for k, s := range l.senders {
+		if now.Sub(s.since) >= limitWindow {
+			delete(l.senders, k)
+		}
+	}
+	s := l.senders[sender]
+	if s == nil {
+		if len(l.senders) >= maxSenders {
+			return limitSilent
+		}
+		if l.senders == nil {
+			l.senders = map[string]*senderLimit{}
+		}
+		s = &senderLimit{since: now}
+		l.senders[sender] = s
+	}
+	if s.told {
+		return limitSilent
+	}
+	if unknown {
+		// Past its limit this only stops the help. What is understood still is.
+		if s.unknown++; s.unknown > maxUnknown {
+			return limitSilent
+		}
+	}
+	if s.answers++; s.answers > maxAnswers {
+		s.told, s.since = true, now
+		return limitTell
+	}
+	return limitAnswer
+}

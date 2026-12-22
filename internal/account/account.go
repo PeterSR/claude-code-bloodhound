@@ -10,6 +10,7 @@ package account
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -85,6 +86,28 @@ func Read(dir string) (Identity, error) {
 		},
 		OAuth: true,
 	}, nil
+}
+
+// ErrNotSeen is returned for an account that no ingest or poll has recorded yet.
+var ErrNotSeen = errors.New("account not seen yet")
+
+// Current returns the recorded account that dir is logged in to right now,
+// without recording anything itself.
+func Current(ctx context.Context, s *store.Store, dir string) (store.Account, Identity, error) {
+	ident, err := Read(dir)
+	if err != nil {
+		return store.Account{}, Identity{}, err
+	}
+	accts, err := s.ListAccounts(ctx)
+	if err != nil {
+		return store.Account{}, Identity{}, err
+	}
+	for _, a := range accts {
+		if a.AccountUUID == ident.AccountUUID && a.OrgUUID == ident.OrgUUID {
+			return a, ident, nil
+		}
+	}
+	return store.Account{}, ident, ErrNotSeen
 }
 
 // Observe reads dir's login and records it, returning the account id.

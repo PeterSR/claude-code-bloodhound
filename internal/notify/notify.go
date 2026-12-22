@@ -28,10 +28,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	ccsock "github.com/PeterSR/claude-code-socket-transport"
+	"github.com/PeterSR/claude-code-socket-transport/shim"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 )
@@ -98,8 +100,8 @@ func (s *Sender) c() *ccsock.Client {
 }
 
 // Sessions lists the registered sessions of every config dir bloodhound
-// watches, each process once. Every Claude Code account has a registry of its
-// own. A registry that cannot be read costs its own sessions only, unless there
+// watches, each process once, without bloodhound's own entry (see package
+// inbox). Every Claude Code account has a registry of its own. A registry that cannot be read costs its own sessions only, unless there
 // are none from the others either.
 func Sessions() ([]ccsock.Session, error) {
 	cfg, err := config.Load()
@@ -121,7 +123,9 @@ func Sessions() ([]ccsock.Session, error) {
 	if err != nil && len(sessions) == 0 {
 		return nil, err
 	}
-	return ccsock.OnePerProcess(sessions), nil
+	return slices.DeleteFunc(ccsock.OnePerProcess(sessions), func(s ccsock.Session) bool {
+		return shim.IsShim(s) && s.Name == FromName
+	}), nil
 }
 
 // Send delivers text to the target and returns the message id the receiver
@@ -144,6 +148,19 @@ func (s *Sender) Send(ctx context.Context, t Target, text string) (string, error
 		FromName:  FromName,
 		SessionID: sess.SessionID,
 	})
+}
+
+// Reply answers a session that wrote to bloodhound itself, so it is known
+// already and not looked up again. from is the "uds:" address bloodhound was
+// reached at, or empty.
+func (s *Sender) Reply(ctx context.Context, sess ccsock.Session, from, text string) error {
+	_, err := s.c().Send(ctx, sess, ccsock.Message{
+		Text:      text,
+		From:      from,
+		FromName:  FromName,
+		SessionID: sess.SessionID,
+	})
+	return err
 }
 
 // Resolve finds the live session a target names. It returns ErrNoInbox or

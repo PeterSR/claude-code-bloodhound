@@ -28,6 +28,7 @@ import (
 	"github.com/PeterSR/claude-code-bloodhound/internal/costweight/priceheal"
 	"github.com/PeterSR/claude-code-bloodhound/internal/events"
 	"github.com/PeterSR/claude-code-bloodhound/internal/events/sensors"
+	"github.com/PeterSR/claude-code-bloodhound/internal/inbox"
 	"github.com/PeterSR/claude-code-bloodhound/internal/ingest"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 	"github.com/PeterSR/claude-code-bloodhound/internal/trail"
@@ -59,6 +60,10 @@ The daemon exposes a JSON HTTP API on a unix-domain socket at
 $XDG_RUNTIME_DIR/bloodhound/api.sock. The bloodhound-gui binary loads
 the dashboard and reverse-proxies its requests over that socket. Pass
 --no-api to run collection only (no HTTP surface).
+
+While it runs, the sessions of every watched account see an agent named
+"bloodhound" and can send it "wake me on reset", "list", "cancel", "left" or
+"help". Set session_inbox to false in config.json to turn that off.
 
 By default, daemon output is mirrored to both stdout and a log file at
 $XDG_STATE_HOME/bloodhound/daemon.log (or the per-OS state directory on
@@ -143,6 +148,18 @@ For one-shot CI-style execution that does each job once and exits, pass
 				if err := server.Serve(ctx, ln, &server.Server{Store: s}); err != nil {
 					fmt.Fprintf(w, "[daemon] api: %v\n", err)
 				}
+			}()
+		}
+
+		// The inbox comes up before the initial cycle too, which can take
+		// minutes. It is on its own goroutine and not under the job lock: a
+		// session that asks something waits for the answer.
+		if !daemonRunOnce {
+			svc := &inbox.Service{Store: s, Log: w}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runInbox(ctx, svc, w)
 			}()
 		}
 
@@ -275,6 +292,35 @@ func (c *claudeDirs) current(w io.Writer) []string {
 }
 
 var liveClaudeDirs claudeDirs
+
+// inboxTick is how often the inbox looks at its setting and at the accounts,
+// and restarts the agent sessions see if it is gone.
+const inboxTick = 10 * time.Second
+
+// runInbox keeps bloodhound reachable for sessions until ctx is done. A message
+// that is being answered then is still answered.
+func runInbox(ctx context.Context, svc *inbox.Service, w io.Writer) {
+	defer svc.Close()
+	t := time.NewTicker(inboxTick)
+	defer t.Stop()
+	on := true
+	for {
+		// A config that cannot be read changes nothing.
+		if cfg, err := config.Load(); err == nil {
+			on = cfg.SessionInbox
+		}
+		var dirs []string
+		if on {
+			dirs = liveClaudeDirs.current(w)
+		}
+		svc.Tick(dirs)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
 
 // pollTick is how often the daemon checks which accounts are due a poll. It
 // only has to be fine enough for the fastest cadence, urgent mode's 60s.

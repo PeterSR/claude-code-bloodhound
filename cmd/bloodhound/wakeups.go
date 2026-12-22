@@ -2,13 +2,19 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"text/tabwriter"
 	"time"
 
+	ccsock "github.com/PeterSR/claude-code-socket-transport"
 	"github.com/spf13/cobra"
 
+	"github.com/PeterSR/claude-code-bloodhound/internal/api/routes"
 	"github.com/PeterSR/claude-code-bloodhound/internal/budget"
+	"github.com/PeterSR/claude-code-bloodhound/internal/inbox"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 	"github.com/PeterSR/claude-code-bloodhound/internal/whenfmt"
 )
@@ -21,11 +27,13 @@ var (
 
 var wakeupsCmd = &cobra.Command{
 	Use:   "wakeups",
-	Short: "Show the sessions bloodhound promised to write to when a window reopens",
-	Long: `A project whose .bloodhound/config.json sets wakeup.mode to "resume" is asking
-bloodhound to carry the wakeup rather than suggest one. When a session in that
-directory is told to stop under pressure, it is noted down here, and when the
-window it was waiting on reopens bloodhound writes to it again.
+	Short: "Show the sessions bloodhound will write to when a window reopens",
+	Long: `Two things put a session on this list. It asked for a wakeup itself, by sending
+"wake me on reset" to the agent "bloodhound" or with "bloodhound wakeups
+request". Or it was told to stop under pressure in a project whose
+.bloodhound/config.json sets wakeup.mode to "resume", which asks bloodhound to
+carry the wakeup rather than suggest one. When the window it was waiting on
+reopens, or the time it named comes, bloodhound writes to it again.
 
 This is the only thing bloodhound does that outlives the message that caused
 it, so it is worth being able to see. Pending rows are promises not yet kept.
@@ -48,6 +56,56 @@ Resolved rows are history and are left alone.`,
 	RunE: runWakeupsClear,
 }
 
+var wakeupsRequestCmd = &cobra.Command{
+	Use:   "request <words>...",
+	Short: "Ask for a wakeup for the session this shell belongs to",
+	Long: `Takes the same words a session can send to the agent "bloodhound", for agents
+that cannot send messages:
+
+  bloodhound wakeups request wake me on reset
+  bloodhound wakeups request "wake me on reset: continue with the migration"
+  bloodhound wakeups request wake me on week reset
+  bloodhound wakeups request wake me at 15:30
+  bloodhound wakeups request list
+  bloodhound wakeups request cancel
+  bloodhound wakeups request left
+
+It is always about the Claude Code session that started the shell, which is
+taken from the messaging socket Claude Code hands to its commands. There is no
+way to name another session. The daemon delivers the wakeup, so it has to be
+running by then.`,
+	Args: cobra.MinimumNArgs(1),
+	RunE: runWakeupsRequest,
+}
+
+func runWakeupsRequest(cmd *cobra.Command, args []string) error {
+	sess, err := inbox.Identify(ccsock.SelfSocketPath())
+	if err != nil {
+		return fmt.Errorf("this shell does not belong to a Claude Code session that can be woken: %w", err)
+	}
+	ctx := cmd.Context()
+	s, err := store.Open(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	reply, ok := inbox.Desk{Store: s}.Answer(ctx, sess, strings.Join(args, " "))
+	fmt.Fprintln(cmd.OutOrStdout(), reply)
+	if !ok {
+		return errors.New("nothing was done")
+	}
+	if path, err := routes.SocketPath(); err == nil {
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		if err != nil {
+			fmt.Fprintln(cmd.ErrOrStderr(), "The bloodhound daemon does not answer. Wakeups are delivered only while it runs.")
+			return nil
+		}
+		conn.Close()
+	}
+	return nil
+}
+
 func runWakeups(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
 	s, err := store.Open(ctx)
@@ -66,13 +124,13 @@ func runWakeups(cmd *cobra.Command, args []string) error {
 
 	if len(rows) == 0 {
 		fmt.Fprintln(cmd.OutOrStdout(),
-			"No wakeups. A project asks for them with wakeup.mode = \"resume\" in its .bloodhound/config.json.")
+			"No wakeups. A session asks for one with `bloodhound wakeups request wake me on reset`, a project with wakeup.mode = \"resume\" in its .bloodhound/config.json.")
 		return nil
 	}
 
 	now := time.Now()
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "SESSION\tDIR\tWINDOW\tARMED\tDUE\tSTATE")
+	fmt.Fprintln(w, "SESSION\tDIR\tWINDOW\tBY\tARMED\tDUE\tSTATE")
 	for _, r := range rows {
 		state := r.Outcome
 		if state == "" {
@@ -81,11 +139,20 @@ func runWakeups(cmd *cobra.Command, args []string) error {
 				state = fmt.Sprintf("pending (%d tries: %s)", r.Attempts, r.Note)
 			}
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s ago\t%s\t%s\n",
+		by, armed := "bloodhound", r.Armed()
+		if r.Asked() {
+			by, armed = "session", time.UnixMilli(r.AskedMS)
+		}
+		window := budget.BucketLabel(r.Bucket)
+		if r.Bucket == store.BucketTime {
+			window = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s ago\t%s\t%s\n",
 			shortSession(r.SessionUUID),
 			budget.Label(r.Cwd),
-			budget.BucketLabel(r.Bucket),
-			whenfmt.Dur(now.Sub(r.Armed()).Milliseconds()),
+			window,
+			by,
+			whenfmt.Dur(now.Sub(armed).Milliseconds()),
 			whenfmt.Phrase(r.Due(), now),
 			state)
 	}
@@ -125,6 +192,6 @@ func init() {
 	wakeupsCmd.Flags().IntVar(&wakeupsLimit, "limit", 20, "how many to show, newest first")
 	wakeupsCmd.Flags().BoolVar(&wakeupsJSON, "json", false, "emit JSON instead of a table")
 	wakeupsClearCmd.Flags().StringVar(&wakeupsSession, "session", "", "only this session's promises")
-	wakeupsCmd.AddCommand(wakeupsClearCmd)
+	wakeupsCmd.AddCommand(wakeupsClearCmd, wakeupsRequestCmd)
 	rootCmd.AddCommand(wakeupsCmd)
 }

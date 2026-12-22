@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/PeterSR/claude-code-bloodhound/internal/inbox"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 )
 
@@ -38,6 +39,16 @@ func cliAccount(ctx context.Context, s *store.Store) (int64, error) {
 }
 
 func main() {
+	// The daemon runs this same program as the agent that sessions see. That
+	// process must not open the config or the database, so it never gets to the
+	// commands.
+	if handled, err := inbox.RunShim(os.Args[1:]); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
