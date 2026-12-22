@@ -18,9 +18,10 @@ ALTER TABLE session_wakeups ADD COLUMN ask_note TEXT NOT NULL DEFAULT '';
 ALTER TABLE session_wakeups ADD COLUMN after_event_id INTEGER NOT NULL DEFAULT 0;
 
 -- A session can wait for several moments on the clock (bucket 'at'), but still
--- only once for each window.
+-- only once for each window of an account. One conversation can be open on two
+-- accounts, whose windows reopen at different times.
 DROP INDEX IF EXISTS idx_session_wakeups_pending;
 CREATE UNIQUE INDEX idx_session_wakeups_pending
-  ON session_wakeups (session_uuid, bucket) WHERE outcome = '' AND bucket <> 'at';
+  ON session_wakeups (session_uuid, bucket, account_id) WHERE outcome = '' AND bucket <> 'at';
 CREATE UNIQUE INDEX idx_session_wakeups_pending_at
-  ON session_wakeups (session_uuid, due_ms) WHERE outcome = '' AND bucket = 'at';
+  ON session_wakeups (session_uuid, due_ms, account_id) WHERE outcome = '' AND bucket = 'at';

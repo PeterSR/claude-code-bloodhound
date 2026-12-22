@@ -28,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -61,10 +62,13 @@ var (
 	// ErrEmptyText means there was nothing to say. A frame with empty content
 	// is silently ignored by the receiver, so it is refused here instead.
 	ErrEmptyText = errors.New("message text is empty")
+	// ErrRegistry means the list of sessions could not be read.
+	ErrRegistry = errors.New("read session registry")
 )
 
-// Target selects one session. Exactly one field should be set; SessionID is
-// the only one safe against a recycled PID on its own, so prefer it.
+// Target selects one session. SessionID is the only field safe against a
+// recycled PID on its own, so prefer it. With a PID beside it, it is that process
+// of the session, which can be open in two. Otherwise set exactly one field.
 type Target struct {
 	SessionID string
 	Name      string
@@ -170,7 +174,7 @@ func (s *Sender) Reply(ctx context.Context, sess ccsock.Session, from, text stri
 func (s *Sender) Resolve(t Target) (ccsock.Session, error) {
 	sessions, err := Sessions()
 	if err != nil {
-		return ccsock.Session{}, fmt.Errorf("read session registry: %w", err)
+		return ccsock.Session{}, fmt.Errorf("%w: %w", ErrRegistry, err)
 	}
 
 	var match *ccsock.Session
@@ -178,7 +182,7 @@ func (s *Sender) Resolve(t Target) (ccsock.Session, error) {
 		sess := sessions[i]
 		switch {
 		case t.SessionID != "":
-			if !sess.Verify(t.SessionID) {
+			if !sess.Verify(t.SessionID) || t.PID != 0 && sess.PID != t.PID {
 				continue
 			}
 		case t.PID != 0:
@@ -246,4 +250,16 @@ func Undeliverable(err error) bool {
 	return errors.Is(err, ErrNoSuchSession) ||
 		errors.Is(err, ErrNoInbox) ||
 		errors.Is(err, ErrUnreachable)
+}
+
+// NotSent reports whether err from Send makes it certain that not a byte was
+// written, so that sending again cannot deliver twice. Everything else is not
+// certain: a session that is stopped takes the message into its socket without
+// confirming it, and reads it when it goes on.
+func NotSent(err error) bool {
+	if Undeliverable(err) || errors.Is(err, ErrRegistry) || errors.Is(err, ErrEmptyText) {
+		return true
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }

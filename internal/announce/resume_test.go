@@ -257,7 +257,7 @@ func TestTwoWindowsReopeningTogetherIsOneWakeup(t *testing.T) {
 		t.Fatalf("resumed %d, sent %d, want exactly one wakeup: %v", st.Resumed, len(rec.sent), rec.sent)
 	}
 	// The later window is the one that was actually holding the work up.
-	if !containsFold(rec.sent[0], "week window has reopened") {
+	if !containsFold(rec.sent[0], "week window should have reopened") {
 		t.Errorf("the wrong window spoke:\n%s", rec.sent[0])
 	}
 	if got := outcomeOf(t, s, ctx, late); got.Outcome != store.WakeupDelivered {

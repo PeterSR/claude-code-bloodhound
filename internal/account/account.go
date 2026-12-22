@@ -110,6 +110,36 @@ func Current(ctx context.Context, s *store.Store, dir string) (store.Account, Id
 	return store.Account{}, ident, ErrNotSeen
 }
 
+// Spending is the recorded account whose limits a session spends, and whether it
+// has any.
+//
+// That is who its config dir is signed in to at this moment. The account of the
+// session's newest turn, which the rest of bloodhound goes by, lags behind a
+// session that was just moved to another account. It is the fallback for a state
+// file that cannot be read.
+func Spending(ctx context.Context, s *store.Store, sessionUUID, dir string) (acct store.Account, metered bool, err error) {
+	if dir != "" {
+		acct, ident, err := Current(ctx, s, dir)
+		if err == nil || errors.Is(err, ErrNotSeen) {
+			return acct, ident.OAuth, err
+		}
+	}
+	id, err := s.AccountForSessionIn(ctx, sessionUUID, config.ClaudeDirKey(dir))
+	if err != nil {
+		return store.Account{}, false, err
+	}
+	accts, err := s.ListAccounts(ctx)
+	if err != nil {
+		return store.Account{}, false, err
+	}
+	for _, a := range accts {
+		if a.ID == id {
+			return a, true, nil
+		}
+	}
+	return store.Account{}, false, ErrNotSeen
+}
+
 // Observe reads dir's login and records it, returning the account id.
 func Observe(ctx context.Context, s *store.Store, dir string, now time.Time) (int64, Identity, error) {
 	ident, err := Read(dir)

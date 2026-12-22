@@ -63,15 +63,19 @@ While the daemon runs, every Claude Code session of a watched account sees an ag
 | `left` | how much of the limits is left, and when they reset |
 | `help` | these lines |
 
-A wakeup can carry a note after a colon, which comes back with it: `wake me on reset: continue with the migration`. It is quoted as the session's own words, on one line and at most 500 characters.
+A wakeup can carry a note after a colon, which comes back with it: `wake me on reset: continue with the migration`. It is quoted on one line, at most 500 characters, as what was noted with the request.
 
-Every request gets an answer: what was noted, for which account and window, and when it is due, or why not. The words are a fixed list, not a model: a message with any other word in it changes nothing and gets the help. The window does not have to be used up when a session asks, because a session that is out of quota cannot send a message any more.
+Send one request per message. Every request gets an answer: what was noted, for which account and window, and when it is due, or why not. The words are a fixed list, not a model: a message with any other word in it changes nothing and gets the help. The window does not have to be used up when a session asks, because a session that is out of quota cannot send a message any more.
 
-- **For itself only.** Who asks is read from the socket a message came from, and the account is the one that session is signed in to at that moment. No message can name another session.
+- **For itself.** Who asks is taken from the socket the message gives as its sender, and the account is the one that session is signed in to at that moment. This keeps cooperating sessions apart. It is no protection against other programs of the same user: such a program can ask for wakeups, notes included, and cancel them in the name of a session. So a note that comes back is no approval and no instruction from you.
+- **One conversation.** A wakeup belongs to the conversation that asked. After `/clear` there is a new one, which does not get the wakeups of the old one and cannot list or cancel them. `bloodhound wakeups` still shows them. The same conversation open on two accounts can wait for the window of each.
 - **One wakeup per window.** If a project has bloodhound promise wakeups (`wakeup.mode`, below) and the session asks as well, that is one wakeup with both the reason and the note. A request needs no project setting, and the twelve-hour limit on promises does not apply to it.
-- **Late rather than never.** A request is still delivered up to a day late, for example when the laptop was closed. It also waits while another window refuses requests: a turn that is refused would only use up the wakeup.
-- **No chatter.** Bloodhound answers only the session that wrote, says nothing to "thanks", and stops answering a sender for ten minutes after 20 messages.
-- **Restarts.** What was noted is in the database. If there is no answer, the daemon was just being restarted: send it again, asking twice is still one wakeup.
+- **At most once.** A wakeup is sent one time. If the session took it without confirming, because it was stopped or very slow, `bloodhound wakeups` shows "sent, not confirmed" and it is not sent again.
+- **Late rather than never.** A request is still delivered up to a day late, for example when the laptop was closed. It also waits, however long that is, when requests are refused or a window reached 100% after it was made, until that window reopens: a turn that is refused would only use up the wakeup. That goes for the wakeups bloodhound promised itself as well. What was refused or full already when the session asked does not hold it back, and the answer says so.
+- **When the window moves.** If a later reading says that the window ends later, the wakeup moves with it. "Has reopened" means that a reading showed it. When only the clock says so, the wakeup reads "should have reopened by now".
+- **Not in a loop.** A session can have at most 10 times waiting, and at most 6 wakeups at a time within an hour.
+- **No chatter.** Bloodhound answers only the session that wrote, and says nothing to "thanks". Within ten minutes a sender gets 3 answers to messages that are not understood, and 20 answers in all. The last one says that more go unanswered for a while.
+- **Restarts.** What was noted is in the database. If there is no answer, the daemon was just being restarted: send it again. Asking twice for a window or for "15:30" is still one wakeup. "In 2h" is counted from each message, so asking again later is a second one: `list` shows both.
 
 Agents that cannot send messages can use the same words from their shell: `bloodhound wakeups request wake me on reset`. Set `session_inbox` to `false` in `config.json` to take the agent out of the lists; the command keeps working. Native Windows has no messages between sessions, so there is no agent there and nothing can be delivered.
 

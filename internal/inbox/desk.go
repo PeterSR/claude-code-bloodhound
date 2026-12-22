@@ -7,9 +7,12 @@
 // already have. `bloodhound wakeups request` takes the same words from a shell.
 // Both go through Parse and Desk, so they cannot drift apart.
 //
-// Whose request it is comes from the socket the message was sent from and the
-// registry entry that socket belongs to (Identify), never from the text or from
-// a name. So a session can only make, see and cancel wakeups for itself.
+// Whose request it is comes from the socket the message gives as its sender and
+// the registry entry that socket belongs to (Identify), never from the text or a
+// name. That keeps sessions that cooperate apart. It is no protection against
+// other programs of the same user: one can give a session's socket as its own,
+// and so ask, see or cancel in the name of that session. Nothing here may tell a
+// session that its wakeup or note is certain to be its own.
 package inbox
 
 import (
@@ -24,7 +27,6 @@ import (
 	"github.com/PeterSR/claude-code-bloodhound/internal/account"
 	"github.com/PeterSR/claude-code-bloodhound/internal/api/routes"
 	"github.com/PeterSR/claude-code-bloodhound/internal/budget"
-	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 	"github.com/PeterSR/claude-code-bloodhound/internal/events"
 	"github.com/PeterSR/claude-code-bloodhound/internal/nowstate"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
@@ -39,6 +41,11 @@ A wakeup can carry a note that comes back with it: "wake me on reset: continue w
 
 // notUnderstood is the answer to anything else.
 const notUnderstood = "Not understood, so nothing was changed. " + Help
+
+// severalReply is the answer to a message with more than one request in it.
+// Taking the first and the rest for its note would lose the others without a
+// word.
+const severalReply = "Nothing was changed: one request per message. Send each of these lines as a message of its own."
 
 // Desk answers the request of one session.
 type Desk struct {
@@ -72,6 +79,8 @@ func (d Desk) Answer(ctx context.Context, sess ccsock.Session, text string) (rep
 		reply, ok, err = d.cancel(ctx, sess, req, now)
 	case VerbLeft:
 		reply, ok, err = d.left(ctx, sess, now)
+	case VerbSeveral:
+		return severalReply, false
 	default:
 		return notUnderstood, false
 	}
@@ -81,32 +90,8 @@ func (d Desk) Answer(ctx context.Context, sess ccsock.Session, text string) (rep
 	return reply, ok
 }
 
-// account is the account whose limits sess is spending.
-//
-// That is who its config dir is signed in to at this moment. The account of the
-// session's newest turn, which the rest of bloodhound goes by, lags behind a
-// session that was just moved to another account, and that is when a session
-// is likely to ask. It is the fallback for a state file that cannot be read.
-func (d Desk) account(ctx context.Context, sess ccsock.Session) (acct store.Account, metered bool, err error) {
-	acct, ident, err := account.Current(ctx, d.Store, sess.Account.ConfigDir)
-	if err == nil || errors.Is(err, account.ErrNotSeen) {
-		return acct, ident.OAuth, err
-	}
-	id, err := d.Store.AccountForSessionIn(ctx, sess.SessionID, config.ClaudeDirKey(sess.Account.ConfigDir))
-	if err != nil {
-		return store.Account{}, false, err
-	}
-	accts, err := d.Store.ListAccounts(ctx)
-	if err != nil {
-		return store.Account{}, false, err
-	}
-	for _, a := range accts {
-		if a.ID == id {
-			return a, true, nil
-		}
-	}
-	return store.Account{}, false, account.ErrNotSeen
-}
+// compute is a variable so that a test can write to the log during a reading.
+var compute = nowstate.Compute
 
 // meter reads the limits of an account together with the newest event they
 // include. A poll that is being written down meanwhile either is in both or in
@@ -117,7 +102,7 @@ func (d Desk) meter(ctx context.Context, acct int64, now time.Time) (*routes.Now
 		if err != nil {
 			return nil, 0, err
 		}
-		pool, perr := nowstate.Compute(ctx, d.Store, acct, now)
+		pool, perr := compute(ctx, d.Store, acct, now)
 		if perr != nil {
 			return nil, 0, perr
 		}
@@ -172,7 +157,13 @@ func (d Desk) wake(ctx context.Context, sess ccsock.Session, req Request, now ti
 		AskedMS:     now.UnixMilli(),
 		AskNote:     req.Note,
 	}
-	acct, metered, err := d.account(ctx, sess)
+	acct, metered, err := account.Spending(ctx, d.Store, sess.SessionID, sess.Account.ConfigDir)
+	var blocks []store.Block
+	if err == nil && metered {
+		if blocks, err = d.Store.Blocks(ctx, acct.ID, sess.SessionID, now.UnixMilli()); err != nil {
+			return "", false, err
+		}
+	}
 	due, what, use := req.At, "", ""
 	if req.Bucket != store.BucketTime {
 		label := budget.BucketLabel(req.Bucket)
@@ -191,6 +182,13 @@ func (d Desk) wake(ctx context.Context, sess ccsock.Session, req Request, now ti
 			return "", false, err
 		}
 		win, at := window(pool, req.Bucket, now)
+		// A refusal of this very window can be newer than the reading, and then
+		// it knows better when the window ends.
+		for _, b := range blocks {
+			if until := time.UnixMilli(b.UntilMS).In(now.Location()); b.Bucket == req.Bucket && until.After(at) {
+				at = until
+			}
+		}
 		switch {
 		case unread(pool) && at.IsZero():
 			return fmt.Sprintf("Not noted: there is no usage reading of %s yet, so it is not known when the %s window resets. Send it again in a few minutes. %s",
@@ -219,6 +217,10 @@ func (d Desk) wake(ctx context.Context, sess ccsock.Session, req Request, now ti
 	if errors.Is(err, store.ErrTooManyWakeups) {
 		return fmt.Sprintf("Not noted: %d times are waiting for this session already, which is the most. \"list\" shows them, \"cancel <number>\" drops one.", store.MaxTimedWakeups), false, nil
 	}
+	if errors.Is(err, store.ErrTooOften) {
+		return fmt.Sprintf("Not noted: this session has %d wakeups at a time within one hour of %s already, delivered or waiting, which is the most. Name a later time, or wait for a window: \"wake me on reset\".",
+			store.MaxTimedPerHour, whenfmt.Clock(due, now)), false, nil
+	}
 	if err != nil {
 		return "", false, err
 	}
@@ -228,13 +230,35 @@ func (d Desk) wake(ctx context.Context, sess ccsock.Session, req Request, now ti
 	if noted.Promised() {
 		reply += " It had promised that already after its warning, and it is still one wakeup."
 	}
+	named := map[string]bool{noted.Bucket: true} // what it waits for
+	for _, b := range blocks {
+		if !named[b.Bucket] {
+			named[b.Bucket] = true
+			reply += "\n" + blockLine(b, now)
+		}
+	}
 	if noted.AskNote != "" {
-		reply += fmt.Sprintf("\nWith your note: \"%s\"", noted.AskNote)
+		reply += fmt.Sprintf("\nWith the note: \"%s\"", noted.AskNote)
 	}
 	if req.NoteCut {
 		reply += fmt.Sprintf("\nThe note was cut to %d characters.", MaxNote)
 	}
 	return reply + fmt.Sprintf("\nThis session can stop until then. To undo it: \"cancel %d\".", noted.ID), true, nil
+}
+
+// blockLine tells a session that asks although its account is refused requests,
+// or should be, that its wakeup goes by the time and not by that.
+func blockLine(b store.Block, now time.Time) string {
+	until := whenfmt.Clock(time.UnixMilli(b.UntilMS).In(now.Location()), now)
+	what := fmt.Sprintf("The %s window is at 100%%, until %s.", budget.BucketLabel(b.Bucket), until)
+	if !b.Meter {
+		who := "The " + budget.BucketLabel(b.Bucket) + " window refused a request"
+		if b.Bucket == "" {
+			who = "A request was refused"
+		}
+		what = fmt.Sprintf("%s %s ago, until %s.", who, whenfmt.Dur(now.UnixMilli()-b.AtMS), until)
+	}
+	return what + " This wakeup does not wait for that."
 }
 
 // describe is one waiting wakeup in a line.
@@ -311,7 +335,7 @@ func (d Desk) cancel(ctx context.Context, sess ccsock.Session, req Request, now 
 }
 
 func (d Desk) left(ctx context.Context, sess ccsock.Session, now time.Time) (string, bool, error) {
-	acct, metered, err := d.account(ctx, sess)
+	acct, metered, err := account.Spending(ctx, d.Store, sess.SessionID, sess.Account.ConfigDir)
 	switch {
 	case errors.Is(err, account.ErrNotSeen) && metered:
 		return "Not known: bloodhound has not read the account of this session yet. Send it again in a few minutes.", false, nil

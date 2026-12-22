@@ -31,6 +31,10 @@ import (
 
 // The test binary is also the agent process the service starts.
 func TestMain(m *testing.M) {
+	if len(os.Args) == 4 && os.Args[1] == listenerCommand {
+		fmt.Fprintln(os.Stderr, listen(os.Args[2], os.Args[3]))
+		os.Exit(1)
+	}
 	if handled, err := RunShim(os.Args[1:]); handled {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -331,7 +335,7 @@ func TestSessionsOfTwoAccountsAskAndAreWoken(t *testing.T) {
 	if err != nil || st.Resumed != 1 {
 		t.Fatalf("resumed %d, %v, %v", st.Resumed, st.Errors, err)
 	}
-	has(t, a.next(), "5h window of work@example.com has reopened", `quoted: "continue with the migration"`)
+	has(t, a.next(), "5h window of work@example.com should have reopened", `quoted: "continue with the migration"`)
 	select {
 	case got := <-b.received:
 		t.Errorf("the other account's session was woken: %s", got)
@@ -455,7 +459,7 @@ func TestTheAccountIsTheOneTheSessionRunsOnNow(t *testing.T) {
 		VALUES (?, 0, '', ?, 'm', 1, 1, 0, 0, 0, 0, 'normal', 'p', 'h', ?)`, c.id, now.UnixMilli(), m.accountID("work")); err != nil {
 		t.Fatal(err)
 	}
-	ask := func(want string, reset time.Time) {
+	ask := func(want string, reset time.Time, waiting int) {
 		t.Helper()
 		sess, err := Identify(c.socket)
 		if err != nil {
@@ -466,11 +470,12 @@ func TestTheAccountIsTheOneTheSessionRunsOnNow(t *testing.T) {
 			t.Fatal(reply)
 		}
 		has(t, reply, want, reset.Format("15:04 MST"))
-		if p, _ := m.s.PendingWakeupsFor(context.Background(), c.id); len(p) != 1 || p[0].DueMS/1000 != reset.Unix() {
-			t.Errorf("pending = %+v", p)
+		// One for each account it asked on, the soonest first.
+		if p, _ := m.s.PendingWakeupsFor(context.Background(), c.id); len(p) != waiting || p[0].DueMS/1000 != reset.Unix() {
+			t.Errorf("pending = %+v, want %d", p, waiting)
 		}
 	}
-	ask("private@example.com", privateReset)
+	ask("private@example.com", privateReset, 1)
 
 	// ~/.claude led to private when the session started and leads to work now.
 	// Its entry is still in private, and so is its login.
@@ -491,9 +496,9 @@ func TestTheAccountIsTheOneTheSessionRunsOnNow(t *testing.T) {
 	if err := config.Save(cfg); err != nil {
 		t.Fatal(err)
 	}
-	ask("private@example.com", privateReset)
+	ask("private@example.com", privateReset, 1)
 	link("work")
-	ask("private@example.com", privateReset)
+	ask("private@example.com", privateReset, 1)
 
 	// Somebody signed in to another account in that dir, and nothing has
 	// ingested or polled since.
@@ -501,7 +506,7 @@ func TestTheAccountIsTheOneTheSessionRunsOnNow(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(m.dir("private"), ".claude.json"), state, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ask("work@example.com", workReset)
+	ask("work@example.com", workReset, 2)
 }
 
 func TestTheAgentIsShownWhereItShouldBe(t *testing.T) {
@@ -578,6 +583,86 @@ func TestABrokenAgentDoesNotStopTheDaemon(t *testing.T) {
 			m.tick("work")
 		}
 		eventually(t, "a line in the log", func() bool { return strings.Contains(m.log.String(), "shim failed") })
+		for range 20 {
+			m.tick("work")
+			time.Sleep(50 * time.Millisecond)
+		}
+		if n := strings.Count(m.log.String(), "shim failed"); n > 2 {
+			t.Errorf("logged %d times:\n%s", n, m.log)
+		}
 		m.svc.Close()
+	}
+}
+
+// ~/.claude can lead to an account, and be switched while the daemon runs. The
+// account keeps its entry, whatever path it was given by.
+func TestAnAccountGivenThroughALinkIsTheSameAccount(t *testing.T) {
+	m := newMachine(t, "work")
+	c := m.session("work", "session-abc12345")
+	link := m.dir("link")
+	if err := os.Symlink(m.dir("work"), link); err != nil {
+		t.Fatal(err)
+	}
+	m.tick("link")
+	var before ccsock.Session
+	eventually(t, "it to be shown", func() bool { s, ok := c.agent(); before = s; return ok })
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	m.tick("work")
+	if after, ok := c.agent(); !ok || after.PID != before.PID {
+		t.Errorf("pid %d, was %d", after.PID, before.PID)
+	}
+}
+
+// Claude Code writes its entry anew now and then, and it is not there for a
+// moment.
+func TestASenderWhoseEntryIsBeingRewritten(t *testing.T) {
+	m := newMachine(t, "work")
+	m.tick("work")
+	c := m.session("work", "session-abc12345")
+	eventually(t, "it to be shown", func() bool { _, ok := c.agent(); return ok })
+	if err := os.Remove(c.file); err != nil {
+		t.Fatal(err)
+	}
+	c.send("list")
+	time.Sleep(100 * time.Millisecond)
+	c.register("work", time.Now())
+	has(t, c.next(), "Nothing is waiting")
+}
+
+func TestTheNumberOfSendersIsBounded(t *testing.T) {
+	var l limiter
+	now := time.Now()
+	for i := range maxSenders {
+		if v := l.take(strconv.Itoa(i), false, now); v != limitAnswer {
+			t.Fatalf("sender %d: %v", i, v)
+		}
+	}
+	if v := l.take("one more", false, now); v != limitSilent || len(l.senders) != maxSenders {
+		t.Errorf("one more: %v, %d senders", v, len(l.senders))
+	}
+	if v := l.take("one more", false, now.Add(limitWindow)); v != limitAnswer || len(l.senders) != 1 {
+		t.Errorf("later: %v, %d senders", v, len(l.senders))
+	}
+}
+
+func TestTheSameFaultIsLoggedOnceAnHour(t *testing.T) {
+	var s seldom
+	now := time.Now()
+	for _, c := range []struct {
+		line string
+		in   time.Duration
+		want bool
+	}{
+		{"time=2026-01-06T14:00:00.5+01:00 msg=\"shim failed\" pid=12", 0, true},
+		{"time=2026-01-06T14:00:20.1+01:00 msg=\"shim failed\" pid=345", 20 * time.Second, false},
+		{"another fault", 30 * time.Second, true},
+		{"time=2026-01-06T14:59:59.0+01:00 msg=\"shim failed\" pid=6", 59 * time.Minute, false},
+		{"time=2026-01-06T15:00:00.6+01:00 msg=\"shim failed\" pid=7", time.Hour, true},
+	} {
+		if got := s.first(c.line, now.Add(c.in)); got != c.want {
+			t.Errorf("%s after %s: %v", c.line, c.in, got)
+		}
 	}
 }

@@ -291,6 +291,9 @@ func mergeAccountTx(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			return err
 		}
 	}
+	if err := mergeWakeupsTx(ctx, tx, from, to); err != nil {
+		return err
+	}
 	for _, t := range append(accountScopedTables, "account_logins", "session_wakeups") {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE `+t+` SET account_id = ? WHERE account_id = ?`, to, from,
@@ -299,6 +302,23 @@ func mergeAccountTx(ctx context.Context, tx *sql.Tx, from, to int64) error {
 		}
 	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, from)
+	return err
+}
+
+// mergeWakeupsTx leaves one pending wakeup where both accounts had one for the
+// same session and window, or the same moment: the one the session asked for.
+func mergeWakeupsTx(ctx context.Context, tx *sql.Tx, from, to int64) error {
+	const drop = `
+		UPDATE session_wakeups
+		   SET outcome = ?, resolved_ms = armed_ms, note = 'the same account under two names'
+		 WHERE outcome = '' AND account_id = ? AND EXISTS (
+		    SELECT 1 FROM session_wakeups o
+		     WHERE o.outcome = '' AND o.account_id = ? AND o.session_uuid = session_wakeups.session_uuid
+		       AND o.bucket = session_wakeups.bucket AND (o.bucket <> 'at' OR o.due_ms = session_wakeups.due_ms)`
+	if _, err := tx.ExecContext(ctx, drop+` AND o.asked_ms > session_wakeups.asked_ms)`, WakeupSuperseded, to, from); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, drop+`)`, WakeupSuperseded, from, to)
 	return err
 }
 

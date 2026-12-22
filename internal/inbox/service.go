@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -97,6 +98,7 @@ type Service struct {
 	pool   *shim.Pool
 	shown  string // the accounts pool was made for
 	quiet  bool   // said that this machine cannot do it
+	faults seldom
 	limits limiter
 }
 
@@ -146,7 +148,7 @@ func (v *Service) Tick(dirs []string) {
 			OnReceipt: nil,
 		})
 		if err != nil {
-			v.logf("sessions cannot write to bloodhound: %v", err)
+			fmt.Fprintf(prefixWriter{v}, "sessions cannot write to bloodhound: %v", err)
 			return
 		}
 		v.pool, v.shown = pool, shown
@@ -209,6 +211,9 @@ func (v *Service) onMessage(m shim.Inbound) {
 		var ok bool
 		reply, ok = Desk{Store: v.Store}.Answer(ctx, sess, m.Body)
 		v.logf("session %s: %s, done=%v", short(sess.SessionID), verb, ok)
+		if verdict == limitLast {
+			reply += fmt.Sprintf("\nMessages that are not understood get no more answers for up to %d minutes. The lines above still do.", int(limitWindow.Minutes()))
+		}
 	}
 	if err := notify.New().Reply(ctx, sess, v.pool.ReplyAddr(AgentName), reply+"\nNo answer is needed."); err != nil {
 		v.logf("answer to session %s: %v", short(sess.SessionID), err)
@@ -216,17 +221,54 @@ func (v *Service) onMessage(m shim.Inbound) {
 }
 
 func (v Verb) String() string {
-	return [...]string{"not understood", "help", "wake", "list", "cancel", "left", "courtesy"}[v]
+	return [...]string{"not understood", "help", "wake", "list", "cancel", "left", "courtesy", "several requests"}[v]
 }
 
 func short(id string) string { return id[:min(8, len(id))] }
 
 // prefixWriter puts what the pool and its process report into the daemon log.
+// The pool tries again every few seconds for as long as the agent does not
+// start, so what it says again is not written again.
 type prefixWriter struct{ v *Service }
 
 func (p prefixWriter) Write(b []byte) (int, error) {
-	p.v.logf("%s", strings.TrimSpace(string(b)))
+	for line := range strings.Lines(string(b)) {
+		if line = strings.TrimSpace(line); line != "" && p.v.faults.first(line, time.Now()) {
+			p.v.logf("%s", line)
+		}
+	}
 	return len(b), nil
+}
+
+// faultEvery is how often the same line may be logged.
+const faultEvery = time.Hour
+
+// seldom remembers which lines were logged lately. Lines that differ only in
+// numbers, such as a time or a pid, are the same line.
+type seldom struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+var digits = regexp.MustCompile(`[0-9.]+`)
+
+func (s *seldom) first(line string, now time.Time) bool {
+	key := digits.ReplaceAllString(line, "#")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, at := range s.seen {
+		if now.Sub(at) >= faultEvery {
+			delete(s.seen, k)
+		}
+	}
+	if _, ok := s.seen[key]; ok {
+		return false
+	}
+	if s.seen == nil {
+		s.seen = map[string]time.Time{}
+	}
+	s.seen[key] = now
+	return true
 }
 
 // What a sender may cause in limitWindow. Two agents that keep answering each
@@ -242,6 +284,7 @@ type limitVerdict int
 
 const (
 	limitAnswer limitVerdict = iota
+	limitLast                // answer, and say that the next one like it is not
 	limitTell                // say once that no more answers come
 	limitSilent
 )
@@ -289,6 +332,9 @@ func (l *limiter) take(sender string, unknown bool, now time.Time) limitVerdict 
 	if s.answers++; s.answers > maxAnswers {
 		s.told, s.since = true, now
 		return limitTell
+	}
+	if unknown && s.unknown == maxUnknown {
+		return limitLast
 	}
 	return limitAnswer
 }

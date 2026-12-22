@@ -63,7 +63,9 @@ the dashboard and reverse-proxies its requests over that socket. Pass
 
 While it runs, the sessions of every watched account see an agent named
 "bloodhound" and can send it "wake me on reset", "list", "cancel", "left" or
-"help". Set session_inbox to false in config.json to turn that off.
+"help". Set session_inbox to false in config.json to turn that off. Who asks is
+what the message says it is: this keeps cooperating sessions apart, and is no
+protection against other programs of the same user.
 
 By default, daemon output is mirrored to both stdout and a log file at
 $XDG_STATE_HOME/bloodhound/daemon.log (or the per-OS state directory on
@@ -295,7 +297,7 @@ var liveClaudeDirs claudeDirs
 
 // inboxTick is how often the inbox looks at its setting and at the accounts,
 // and restarts the agent sessions see if it is gone.
-const inboxTick = 10 * time.Second
+var inboxTick = 10 * time.Second
 
 // runInbox keeps bloodhound reachable for sessions until ctx is done. A message
 // that is being answered then is still answered.

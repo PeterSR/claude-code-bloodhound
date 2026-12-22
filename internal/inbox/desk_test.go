@@ -12,6 +12,9 @@ import (
 
 	ccsock "github.com/PeterSR/claude-code-socket-transport"
 
+	"github.com/PeterSR/claude-code-bloodhound/internal/account"
+	"github.com/PeterSR/claude-code-bloodhound/internal/api/routes"
+	"github.com/PeterSR/claude-code-bloodhound/internal/events"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 	"github.com/PeterSR/claude-code-bloodhound/internal/usage"
 )
@@ -43,6 +46,16 @@ func TestARequestThatCannotBeNotedSaysWhyAndWhatToDo(t *testing.T) {
 			pct := 5
 			_, _ = m.s.RecordUsage(context.Background(), m.accountID("work"), usage.Result{OK: true, FetchedAt: now, WeekPct: &pct}, nil)
 		}, "wake me on reset", []string{"no 5h limit"}},
+		{"no subscription although the account is known", func(m *machine) {
+			_ = os.WriteFile(filepath.Join(m.dir("work"), ".claude.json"), []byte(`{}`), 0o600)
+			if _, _, err := account.Observe(context.Background(), m.s, m.dir("work"), now); err != nil {
+				m.t.Fatal(err)
+			}
+		}, "wake me on reset", []string{"does not run on a Claude subscription"}},
+		{"another window refused until later", func(m *machine) {
+			m.reading("work", now.Add(-6*time.Hour), 90, now.Add(-time.Hour))
+			m.refusal("work", "week", now.Add(-time.Minute), now.Add(40*time.Hour))
+		}, "wake me on reset", []string{"has reopened already, 1h ago"}},
 		{"no subscription", func(m *machine) {
 			_ = os.WriteFile(filepath.Join(m.dir("work"), ".claude.json"), []byte(`{}`), 0o600)
 		}, "wake me on reset", []string{"does not run on a Claude subscription"}},
@@ -79,11 +92,11 @@ func TestATimeNeedsNoAccount(t *testing.T) {
 	}
 	has(t, got, "Noted", "look at the deploy", now.Add(2*time.Hour+time.Minute-1).Truncate(time.Minute).Format("15:04 MST"))
 	for i := range store.MaxTimedWakeups - 1 {
-		if _, ok := m.at(now.Add(time.Duration(i+1)*time.Minute), "wake me in 2h"); !ok {
+		if _, ok := m.at(now.Add(time.Duration(i+1)*20*time.Minute), "wake me in 2h"); !ok {
 			t.Errorf("%d refused", i)
 		}
 	}
-	got, ok = m.at(now, "wake me in 5h")
+	got, ok = m.at(now, "wake me in 9h")
 	if ok {
 		t.Error("one too many was noted")
 	}
@@ -122,4 +135,44 @@ func TestTheResetOfARefusalIsUsed(t *testing.T) {
 		t.Error("not noted")
 	}
 	has(t, got, now.Add(2*time.Hour).Format("15:04 MST"))
+}
+
+// Two requests in one message change nothing, in no order.
+func TestSeveralRequestsChangeNothing(t *testing.T) {
+	m := newMachine(t, "work")
+	now := time.Now()
+	m.reading("work", now, 42, now.Add(time.Hour))
+	got, ok := m.at(now, "wake me on reset\nwake me on week reset")
+	if ok || len(m.pending()) != 0 {
+		t.Errorf("done: %+v", m.pending())
+	}
+	has(t, got, "Nothing was changed", "one request per message")
+}
+
+// A poll that is written down while the limits are being read can bring the
+// reset that a request is about to wait for.
+func TestAReadingDuringTheRequestIsNotTakenForALaterOne(t *testing.T) {
+	m := newMachine(t, "work")
+	now := time.Now()
+	m.reading("work", now, 42, now.Add(time.Hour))
+	real := compute
+	t.Cleanup(func() { compute = real })
+	calls := 0
+	var during int64
+	compute = func(ctx context.Context, s *store.Store, acct int64, at time.Time) (*routes.NowResponse, error) {
+		pool, err := real(ctx, s, acct, at)
+		if calls++; calls == 1 {
+			var aerr error
+			if during, aerr = events.AppendTx(ctx, s.DB, now.UnixMilli(), "window.reset", events.Scope{Bucket: "session", Account: acct}, nil); aerr != nil {
+				t.Fatal(aerr)
+			}
+		}
+		return pool, err
+	}
+	if r, ok := m.at(now, "wake me on reset"); !ok {
+		t.Fatal(r)
+	}
+	if p := m.pending(); calls != 2 || len(p) != 1 || p[0].AfterEventID != during {
+		t.Errorf("read %d times, pending %+v, want it to come after event %d", calls, p, during)
+	}
 }

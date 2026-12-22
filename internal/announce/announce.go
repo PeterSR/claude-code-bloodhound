@@ -738,21 +738,52 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 		return err
 	}
 	nowMS := now.UnixMilli()
+	for i, w := range pending {
+		// One from before the account was recorded with it.
+		if w.AccountID == 0 && w.Bucket != store.BucketTime {
+			if acct, err := s.AccountForSession(ctx, w.SessionUUID); err == nil {
+				pending[i].AccountID = acct
+			}
+		}
+	}
 
 	// A window can turn over earlier than the reading that armed the promise
 	// predicted, and the log knows before the clock does. Consulting it costs
 	// one query, and only when something is still waiting.
-	early := earlyResets(ctx, s, pending, nowMS)
+	early := earlyResets(ctx, s, pending)
+
+	// The clock is only a guess at when a window reopens. What the newest reading
+	// says comes before any decision about what is due.
+	reopened := map[int64]bool{}
+	for i := range pending {
+		w := &pending[i]
+		if w.DueMS > nowMS && !early[w.ID] {
+			continue
+		}
+		shown, moved, err := settleWindow(ctx, s, w, early[w.ID], now, opt.DryRun)
+		if err != nil {
+			st.Errors = append(st.Errors, fmt.Sprintf("wakeup %d: %v", w.ID, err))
+		}
+		reopened[w.ID] = shown
+		if moved {
+			st.Skipped["wakeup moved with its window"]++
+		}
+	}
 
 	// The latest deadline still ahead of us, per session. A session warned
 	// about both windows must not be woken by the 5h reopening while the week
 	// is still shut: that hands it back the wall it stopped at, at the cost of
 	// the whole prefix. The later promise carries it instead. A wakeup the
 	// session merely asked for says nothing about its window being shut.
-	stillShut := map[string]int64{}
+	type meterOf struct {
+		session string
+		account int64
+	}
+	of := func(w store.SessionWakeup) meterOf { return meterOf{w.SessionUUID, w.AccountID} }
+	stillShut := map[meterOf]int64{}
 	for _, w := range pending {
-		if w.Promised() && w.DueMS > nowMS && !early[w.ID] && w.DueMS > stillShut[w.SessionUUID] {
-			stillShut[w.SessionUUID] = w.DueMS
+		if w.Promised() && w.DueMS > nowMS && !early[w.ID] && w.DueMS > stillShut[of(w)] {
+			stillShut[of(w)] = w.DueMS
 		}
 	}
 
@@ -771,13 +802,13 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 	// that was actually holding the work up, and the other resolves quietly.
 	// Without this a session warned about both gets woken twice in a minute,
 	// which is the same cold prefix paid twice over.
-	speaks := map[string]int64{}
+	speaks := map[meterOf]int64{}
 	for _, w := range due {
 		if nowMS > w.ExpireMS || !w.Promised() {
 			continue // a stale promise never speaks, so it never wins the slot
 		}
-		if cur, ok := speaks[w.SessionUUID]; !ok || w.DueMS > cur {
-			speaks[w.SessionUUID] = w.DueMS
+		if cur, ok := speaks[of(w)]; !ok || w.DueMS > cur {
+			speaks[of(w)] = w.DueMS
 		}
 	}
 
@@ -819,12 +850,12 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 		// What the session asked for is delivered as it was asked. Only a
 		// promise of bloodhound's own gives way to another window.
 		if !w.Asked() {
-			if until, ok := stillShut[w.SessionUUID]; ok && until > w.DueMS {
+			if until, ok := stillShut[of(w)]; ok && until > w.DueMS {
 				resolve(w, store.WakeupSuperseded, "another window this session was warned about is still shut")
 				st.Skipped["wakeup superseded by a later window"]++
 				continue
 			}
-			if speaks[w.SessionUUID] != w.DueMS {
+			if speaks[of(w)] != w.DueMS {
 				resolve(w, store.WakeupSuperseded, "a later window reopened in the same pass and carries this")
 				st.Skipped["wakeup superseded by a later window"]++
 				continue
@@ -855,17 +886,16 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 			g = *opt.Gate
 		}
 		g.AllowAtRest, g.AllowCold = true, true
-		var sess ccsock.Session
-		admitted, skip := false, ""
+		var live []ccsock.Session
+		skip := ""
 		for _, c := range byUUID[uuid] {
-			d := g.Admit(c)
-			if d.Admit {
-				sess, admitted = c, true
-				break
+			if d := g.Admit(c); d.Admit {
+				live = append(live, c)
+			} else {
+				skip = d.Skip
 			}
-			skip = d.Skip
 		}
-		if !admitted {
+		if len(live) == 0 {
 			if skip == "" {
 				// The session is gone from the registry, which usually means it
 				// was closed. Kept pending rather than retired: a registry read
@@ -877,36 +907,67 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 			continue
 		}
 
-		group = releaseHeld(ctx, s, sess, group, now, opt, st)
-		if len(group) == 0 {
-			continue
-		}
-		var parts []string
-		for _, w := range group {
-			if w.Asked() {
-				parts = append(parts, askedText(w, names[w.AccountID], now))
-			} else {
-				parts = append(parts, resumeText(w, sess, now, configFor(w.Cwd)))
-			}
-		}
-		if opt.DryRun {
-			st.Resumed++
-			continue
-		}
-		if _, err := sender.Send(ctx, notify.Target{SessionID: sess.SessionID}, strings.Join(parts, "\n\n")); err != nil {
-			if notify.Undeliverable(err) {
-				touch(notify.SkipUnreachable)
+		for _, to := range targetsFor(ctx, s, live, group) {
+			ws := releaseHeld(ctx, s, to.sess, to.acct, to.group, now, opt, st)
+			if len(ws) == 0 {
 				continue
 			}
-			st.Errors = append(st.Errors, fmt.Sprintf("wakeup %d: %v", group[0].ID, err))
-			continue
+			if opt.DryRun {
+				st.Resumed++
+				continue
+			}
+			sendWakeups(ctx, s, sender, to.sess, ws, now, st, func(w store.SessionWakeup) string {
+				if w.Asked() {
+					return askedText(w, names[w.AccountID], reopened[w.ID], now)
+				}
+				return resumeText(w, to.sess, reopened[w.ID], now, configFor(w.Cwd))
+			})
 		}
-		for _, w := range group {
-			resolve(w, store.WakeupDelivered, "")
-		}
-		st.Resumed++
 	}
 	return nil
+}
+
+// sendWakeups sends what is due for one session as one message, at most once.
+//
+// The wakeups are claimed before anything can reach the socket. They wait again
+// only when it is certain that nothing did. A session that is slow or stopped
+// takes the message without confirming it, and trying again would put another
+// copy in its socket every minute.
+func sendWakeups(ctx context.Context, s *store.Store, sender Sender, sess ccsock.Session, ws []store.SessionWakeup, now time.Time, st *Stats, text func(store.SessionWakeup) string) {
+	ws, err := s.ClaimWakeups(ctx, ws, now.UnixMilli())
+	if err != nil {
+		st.Errors = append(st.Errors, fmt.Sprintf("wakeups of a session: %v", err))
+		return
+	}
+	if len(ws) == 0 {
+		return // another pass has them, or they were cancelled just now
+	}
+	parts := make([]string, len(ws))
+	for i, w := range ws {
+		parts[i] = text(w)
+	}
+	_, err = sender.Send(ctx, notify.Target{SessionID: sess.SessionID, PID: sess.PID}, strings.Join(parts, "\n\n"))
+
+	// How it ended is written down also when the daemon is being stopped.
+	ctx = context.WithoutCancel(ctx)
+	settle := func(w store.SessionWakeup) error { return s.SettleWakeup(ctx, w.ID, store.WakeupDelivered, "") }
+	switch {
+	case err == nil:
+		st.Resumed++
+	case notify.NotSent(err):
+		st.Skipped[notify.SkipUnreachable]++
+		settle = func(w store.SessionWakeup) error { return s.UnclaimWakeup(ctx, w.ID, err.Error()) }
+	default:
+		st.Errors = append(st.Errors, fmt.Sprintf("wakeup %d: sent, not confirmed: %v", ws[0].ID, err))
+		settle = func(w store.SessionWakeup) error {
+			return s.SettleWakeup(ctx, w.ID, store.WakeupUnconfirmed, err.Error())
+		}
+	}
+	for _, w := range ws {
+		if err := settle(w); err != nil {
+			st.Errors = append(st.Errors, fmt.Sprintf("wakeup %d: %v", w.ID, err))
+		}
+	}
 }
 
 // earlyResets reports which of the promises, by id, wait for a window that has
@@ -918,10 +979,10 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 // when a poll saw the window turn over sooner than the reading that armed it
 // predicted. A failure here means the promise fires on its own deadline
 // instead, which is the answer it would have had anyway.
-func earlyResets(ctx context.Context, s *store.Store, pending []store.SessionWakeup, nowMS int64) map[int64]bool {
+func earlyResets(ctx context.Context, s *store.Store, pending []store.SessionWakeup) map[int64]bool {
 	oldest := int64(0)
 	for _, w := range pending {
-		if w.DueMS > nowMS && (oldest == 0 || w.ArmedMS < oldest) {
+		if w.Bucket != store.BucketTime && (oldest == 0 || w.ArmedMS < oldest) {
 			oldest = w.ArmedMS
 		}
 	}
@@ -942,17 +1003,11 @@ func earlyResets(ctx context.Context, s *store.Store, pending []store.SessionWak
 	}
 	out := map[int64]bool{}
 	for _, w := range pending {
-		acct := w.AccountID
-		if acct == 0 {
-			if acct, err = s.AccountForSession(ctx, w.SessionUUID); err != nil {
-				continue
-			}
-		}
-		for _, e := range forAccount(evs, acct) {
+		for _, e := range forAccount(evs, w.AccountID) {
 			// A reset from before this wakeup was noted is not the one it
 			// waits for, even when an older wakeup made us read that far back.
 			after := e.TSUnixMS >= w.ArmedMS
-			if w.AfterEventID > 0 {
+			if w.Asked() {
 				after = e.ID > w.AfterEventID
 			}
 			if after && e.Scope.Bucket == w.Bucket {
@@ -970,15 +1025,15 @@ func earlyResets(ctx context.Context, s *store.Store, pending []store.SessionWak
 // on the way in, and nobody is watching the terminal; a line that only makes
 // sense to someone who remembers the warning is a line that lands as noise.
 // So it says what reopened, what stopped, and how long ago.
-func resumeText(w store.SessionWakeup, sess ccsock.Session, now time.Time, cfg projectconfig.Config) string {
+func resumeText(w store.SessionWakeup, sess ccsock.Session, reopened bool, now time.Time, cfg projectconfig.Config) string {
 	bucket := budget.BucketLabel(w.Bucket)
 	waited := whenfmt.Dur(now.Sub(w.Armed()).Milliseconds())
 
-	fallback := fmt.Sprintf("The %s window has reopened. Work here stopped %s ago under the pressure bloodhound flagged then, and can pick up again now.",
-		bucket, waited)
+	fallback := fmt.Sprintf("The %s window %s. Work here stopped %s ago under the pressure bloodhound flagged then, and can pick up again now.",
+		bucket, hasReopened(reopened), waited)
 	if w.Reason != "" {
-		fallback = fmt.Sprintf("The %s window has reopened, so work here can pick up again. What stopped it %s ago: %s",
-			bucket, waited, w.Reason)
+		fallback = fmt.Sprintf("The %s window %s, so work here can pick up again. What stopped it %s ago: %s",
+			bucket, hasReopened(reopened), waited, w.Reason)
 	}
 
 	v := projectconfig.Vars{

@@ -27,6 +27,8 @@ const (
 	VerbLeft
 	// VerbNone is a courtesy such as "thanks", which needs no answer.
 	VerbNone
+	// VerbSeveral is more than one request in one message, one to a line.
+	VerbSeveral
 )
 
 // Request is one parsed message.
@@ -68,6 +70,37 @@ func Parse(text string, now time.Time) Request {
 	if len(text) > maxRead {
 		text = text[:maxRead]
 	}
+	if several(text, now) {
+		return Request{Verb: VerbSeveral}
+	}
+	return parseOne(text, now)
+}
+
+// several reports whether a message has a request on its first line and another
+// one below, which would otherwise pass for a note.
+func several(text string, now time.Time) bool {
+	requests := 0
+	for line := range strings.Lines(text) {
+		line = strings.TrimLeft(strings.TrimSpace(line), "-*\u2022 ")
+		if line == "" {
+			continue
+		}
+		switch parseOne(line, now).Verb {
+		case VerbWake, VerbList, VerbCancel, VerbLeft:
+			requests++
+		default:
+			if requests == 0 {
+				return false
+			}
+		}
+		if requests > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func parseOne(text string, now time.Time) Request {
 	head, note, hasNote := splitNote(strings.TrimSpace(text))
 	head = normalize(head)
 	words := strings.Fields(head)
@@ -141,10 +174,15 @@ func splitNote(s string) (head, note string, found bool) {
 	return s, "", false
 }
 
+// fiveHour is the name of the window, and not a part of "five hours", "25 hours"
+// or "15 hour".
+var fiveHour = regexp.MustCompile(`\b(?:five|5)[ -]hour\b`)
+
 // normalize lowers a request and takes away what does not matter in it.
 func normalize(s string) string {
 	s = strings.ToLower(s)
-	s = strings.NewReplacer("'", "", "\u2019", "", "five-hour", "5h", "five hour", "5h", "5-hour", "5h", "5 hour", "5h").Replace(s)
+	s = strings.NewReplacer("'", "", "\u2019", "").Replace(s)
+	s = fiveHour.ReplaceAllString(s, "5h")
 	words := strings.Fields(s)
 	for i, w := range words {
 		words[i] = strings.Trim(w, ".,!?;`\"")
@@ -234,7 +272,7 @@ func parseCancel(words []string) Request {
 var (
 	clockRe    = regexp.MustCompile(`^(\d{1,2})(?::(\d{2}))?(am|pm)?$`)
 	dateRe     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
-	durationRe = regexp.MustCompile(`^(\d{1,5})(days?|d|hours?|hrs?|h|minutes?|mins?|m)`)
+	durationRe = regexp.MustCompile(`^(\d{1,5})(?:[.,](\d{1,2}))?(days?|d|hours?|hrs?|h|minutes?|mins?|m)`)
 	weekdays   = map[string]time.Weekday{
 		"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday,
 		"thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday,
@@ -244,10 +282,16 @@ var (
 // parseTime reads a moment. isTime is false when the words are not one at all,
 // and problem says what is wrong with one that cannot be used.
 func parseTime(words []string, now time.Time) (at time.Time, isTime bool, problem string) {
-	switch words[0] {
-	case "in":
-		at, isTime = parseIn(strings.Join(words[1:], ""), now)
-	case "at", "on", "today", "tomorrow":
+	fromNow := len(words) > 2 && words[len(words)-2] == "from" && words[len(words)-1] == "now"
+	if fromNow {
+		words = words[:len(words)-2]
+	}
+	switch {
+	case words[0] == "in" || words[0] == "after":
+		at, isTime = parseIn(words[1:], now)
+	case fromNow:
+		at, isTime = parseIn(words, now)
+	case slices.Contains([]string{"at", "on", "today", "tomorrow"}, words[0]):
 		at, isTime = parseAt(words, now)
 	default:
 		if _, ok := weekdayOf(words[0]); ok || dateRe.MatchString(words[0]) {
@@ -265,22 +309,67 @@ func parseTime(words []string, now time.Time) (at time.Time, isTime bool, proble
 	return at, true, ""
 }
 
-func parseIn(s string, now time.Time) (time.Time, bool) {
-	var d time.Duration
+var (
+	numbers = map[string]int{
+		"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+		"ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15,
+		"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "ninety": 90,
+	}
+	halfAnHour    = regexp.MustCompile(`\bhalf (?:an? )?hour\b`)
+	quarterHour   = regexp.MustCompile(`\b(?:a )?quarter of an hour\b`)
+	halfBefore    = regexp.MustCompile(`(\S+) and a half (hours?|hrs?|h)\b`)
+	halfAfter     = regexp.MustCompile(`(hours?|hrs?|h) and a half\b`)
+	bareMinutesRe = regexp.MustCompile(`^[0-5]?\d$`)
+)
+
+// durationText writes a duration the way durationRe reads it: "one and a half
+// hours" and "twenty-five minutes" in digits, and without spaces.
+func durationText(words []string) string {
+	s := strings.ReplaceAll(strings.Join(words, " "), "-", " ")
+	s = halfAnHour.ReplaceAllString(s, "30 minutes")
+	s = quarterHour.ReplaceAllString(s, "15 minutes")
+	s = halfBefore.ReplaceAllString(s, "$1 $2 30 minutes")
+	s = halfAfter.ReplaceAllString(s, "$1 30 minutes")
+	var out strings.Builder
+	words = strings.Fields(s)
+	for i := 0; i < len(words); i++ {
+		n, ok := numbers[words[i]]
+		if !ok {
+			out.WriteString(words[i])
+			continue
+		}
+		if n >= 20 && i+1 < len(words) {
+			if ones := numbers[words[i+1]]; ones > 0 && ones < 10 && len(words[i+1]) > 2 {
+				n += ones
+				i++
+			}
+		}
+		out.WriteString(strconv.Itoa(n))
+	}
+	return out.String()
+}
+
+func parseIn(words []string, now time.Time) (time.Time, bool) {
+	s := durationText(words)
+	var d, unit time.Duration
 	for s != "" {
 		m := durationRe.FindStringSubmatch(s)
 		if m == nil {
-			return time.Time{}, false
+			if unit != time.Hour || !bareMinutesRe.MatchString(s) { // "2h30"
+				return time.Time{}, false
+			}
+			m = []string{s, s, "", "m"}
 		}
 		n, _ := strconv.Atoi(m[1])
-		unit := time.Minute
-		switch m[2][0] {
+		part, _ := strconv.ParseFloat("0."+m[2]+"0", 64)
+		unit = time.Minute
+		switch m[3][0] {
 		case 'd':
 			unit = 24 * time.Hour
 		case 'h':
 			unit = time.Hour
 		}
-		d += time.Duration(n) * unit
+		d += time.Duration(n)*unit + time.Duration(part*float64(unit)).Round(time.Second)
 		s = strings.TrimPrefix(s[len(m[0]):], "and")
 	}
 	// To the minute, which is how often anybody looks, and rounded up so that
@@ -318,7 +407,15 @@ func parseAt(words []string, now time.Time) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	on := func(y int, m time.Month, d int) time.Time {
-		return time.Date(y, m, d, hour, minute, 0, 0, now.Location())
+		at := time.Date(y, m, d, hour, minute, 0, 0, now.Location())
+		if at.Hour() != hour || at.Minute() != minute {
+			// The clock skips this moment. Go on from it with the time that was
+			// in force before, which is what it would show had it been slow to
+			// change: 02:30 is then 03:30, and never the hour before.
+			_, before := at.Add(-3 * time.Hour).Zone()
+			at = time.Date(y, m, d, hour, minute, 0, 0, time.UTC).Add(-time.Duration(before) * time.Second).In(now.Location())
+		}
+		return at
 	}
 	y, m, d := now.Date()
 	if len(words) == 1 {

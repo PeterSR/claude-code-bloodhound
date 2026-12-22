@@ -67,7 +67,7 @@ func TestAPromiseAndARequestForOneWindowAreOneWakeup(t *testing.T) {
 
 // A promise reads the account of the session's newest turn, which lags behind a
 // session that was moved to another account. It must not move the deadline of a
-// request to the wrong meter.
+// request to the wrong meter: each account's window has a wakeup of its own.
 func TestAPromiseOnAnotherAccountLeavesARequestAlone(t *testing.T) {
 	s, ctx := budgetStore(t)
 	now := time.Now()
@@ -82,12 +82,11 @@ func TestAPromiseOnAnotherAccountLeavesARequestAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending, _ := s.PendingWakeups(ctx)
-	if len(pending) != 1 || pending[0].DueMS != request.DueMS || pending[0].AccountID != 2 || pending[0].Reason != "" {
+	if len(pending) != 2 || pending[0].AccountID != 1 || pending[0].Asked() || pending[1].DueMS != request.DueMS || pending[1].AccountID != 2 || pending[1].Reason != "" {
 		t.Errorf("pending = %+v", pending)
 	}
 
-	// The other way round the request wins, and the warning about the other
-	// account's window is not its reason.
+	// And the other way round.
 	promise.SessionUUID = "session-def67890"
 	if _, err := s.ArmWakeup(ctx, promise); err != nil {
 		t.Fatal(err)
@@ -167,14 +166,14 @@ func TestAHeldWakeupKeepsItsGraceAfterTheHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	until := now.Add(72 * time.Hour).UnixMilli()
+	until := now.Add(96 * time.Hour).UnixMilli()
 	for range 3 { // every pass while it is held
 		if err := s.HoldWakeup(ctx, w.ID, until, "held"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	pending, _ := s.PendingWakeups(ctx)
-	if want := until + (24 * time.Hour).Milliseconds(); len(pending) != 1 || pending[0].ExpireMS != want || pending[0].DueMS != w.DueMS {
+	if want := until; len(pending) != 1 || pending[0].ExpireMS != want || pending[0].DueMS != w.DueMS {
 		t.Errorf("pending = %+v, want expiry %d", pending, want)
 	}
 }
@@ -263,5 +262,116 @@ func TestMigration0019_KeepsEveryWakeup(t *testing.T) {
 	}
 	if pending, _ := s.PendingWakeups(ctx); len(pending) != 2 {
 		t.Errorf("pending = %d, want 2", len(pending))
+	}
+}
+
+// One recorded before accounts were is the same wakeup, not a second one.
+func TestAWakeupWithoutAnAccountIsRefreshedByOneWith(t *testing.T) {
+	s, ctx := budgetStore(t)
+	now := time.Now()
+	old := aWakeup("session-abc12345", "session", now, time.Hour) // account 0
+	if _, err := s.ArmWakeup(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.RequestWakeup(ctx, aRequest("session-abc12345", "session", now, 2*time.Hour, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := s.PendingWakeups(ctx); len(pending) != 1 || got.AccountID != 1 || got.Reason != old.Reason {
+		t.Errorf("pending = %+v", pending)
+	}
+}
+
+func TestMergedAccountsKeepTheWakeupThatWasAskedFor(t *testing.T) {
+	for _, asked := range []int64{1, 2} {
+		s, ctx := budgetStore(t)
+		now := time.Now()
+		request := aRequest("session-abc12345", "session", now, time.Hour, "go on")
+		request.AccountID = asked
+		promise := aWakeup("session-abc12345", "session", now, time.Hour)
+		promise.AccountID = 3 - asked
+		if _, err := s.RequestWakeup(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ArmWakeup(ctx, promise); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := s.DB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mergeAccountTx(ctx, tx, 1, 2); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if p, _ := s.PendingWakeups(ctx); len(p) != 1 || p[0].AskNote != "go on" || p[0].AccountID != 2 {
+			t.Errorf("asked on %d: pending = %+v", asked, p)
+		}
+	}
+}
+
+func TestAClaimedWakeupIsNeverClaimedAgain(t *testing.T) {
+	s, ctx := budgetStore(t)
+	now := time.Now()
+	ask := func(note string) SessionWakeup {
+		t.Helper()
+		w, err := s.RequestWakeup(ctx, aRequest("session-abc12345", "session", now, time.Hour, note))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	claim := func(w SessionWakeup) int {
+		t.Helper()
+		got, err := s.ClaimWakeups(ctx, []SessionWakeup{w}, now.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(got)
+	}
+	w := ask("")
+	stale := w
+	stale.DueMS--
+	if claim(stale) != 0 {
+		t.Error("claimed with a deadline it no longer has")
+	}
+	if claim(w) != 1 || claim(w) != 0 {
+		t.Error("not claimed exactly once")
+	}
+	// The process died here.
+	if p, _ := s.PendingWakeups(ctx); len(p) != 0 {
+		t.Errorf("pending = %+v", p)
+	}
+	if ok, _ := s.CancelWakeupFor(ctx, w.SessionUUID, w.ID, 1); ok {
+		t.Error("cancelled after it was claimed")
+	}
+	// Given back, it waits again.
+	if err := s.UnclaimWakeup(ctx, w.ID, "nobody there"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.PendingWakeups(ctx); len(p) != 1 || p[0].Attempts != 1 || p[0].ResolvedMS != 0 {
+		t.Errorf("pending = %+v", p)
+	}
+	// Unless it was asked for again meanwhile.
+	claim(w)
+	again := ask("again")
+	if err := s.UnclaimWakeup(ctx, w.ID, "nobody there"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.PendingWakeups(ctx); len(p) != 1 || p[0].ID != again.ID {
+		t.Errorf("pending = %+v", p)
+	}
+	// What is settled stays so.
+	claim(again)
+	if err := s.SettleWakeup(ctx, again.ID, WakeupDelivered, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UnclaimWakeup(ctx, again.ID, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.PendingWakeups(ctx); len(p) != 0 {
+		t.Errorf("pending = %+v", p)
 	}
 }

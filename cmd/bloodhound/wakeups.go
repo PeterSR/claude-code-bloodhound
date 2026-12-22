@@ -37,6 +37,8 @@ reopens, or the time it named comes, bloodhound writes to it again.
 
 This is the only thing bloodhound does that outlives the message that caused
 it, so it is worth being able to see. Pending rows are promises not yet kept.
+"sent, not confirmed" means that the session may have read it and never said so,
+for example because it was stopped. It is not sent again.
 Resolved ones say how they ended: delivered, superseded by a window that was
 still shut, or expired because nothing was reachable before the reason went
 stale.`,
@@ -72,8 +74,11 @@ that cannot send messages:
 
 It is always about the Claude Code session that started the shell, which is
 taken from the messaging socket Claude Code hands to its commands. There is no
-way to name another session. The daemon delivers the wakeup, so it has to be
-running by then.`,
+way to name another session. That keeps sessions apart that cooperate. It is no
+protection against other programs of the same user, which can ask for and cancel
+wakeups in the name of a session, notes included.
+
+The daemon delivers the wakeup, so it has to be running by then.`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: runWakeupsRequest,
 }
@@ -138,6 +143,9 @@ func runWakeups(cmd *cobra.Command, args []string) error {
 			if r.Attempts > 0 {
 				state = fmt.Sprintf("pending (%d tries: %s)", r.Attempts, r.Note)
 			}
+		}
+		if state == store.WakeupUnconfirmed {
+			state = "sent, not confirmed"
 		}
 		by, armed := "bloodhound", r.Armed()
 		if r.Asked() {

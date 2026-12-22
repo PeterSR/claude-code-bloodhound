@@ -106,7 +106,8 @@ func TestParseGuessesNothing(t *testing.T) {
 		"wake me at 2026-13-40 09:00", "wake me at noon",
 		"cancel 5h and week", "cancel -1", "cancel 0", "cancel session-abc12345", "cancel: the plan changed", "cancel the deploy",
 		"list: everything I did", "help me with the migration", "I will wake me on reset",
-		"The 5h window has reopened. You asked bloodhound 3h ago to be woken then.",
+		"The 5h window has reopened. This wakeup was requested from bloodhound 3h ago.",
+		"wake me in 1 month", "wake me in 30 seconds", "wake me in an or two hours", "wake me in five", "wake me from now",
 	} {
 		if got := Parse(text, testNow); got.Verb != VerbUnknown {
 			t.Errorf("%q was understood as %+v", text, got)
@@ -141,5 +142,74 @@ func TestAHugeMessageIsReadQuickly(t *testing.T) {
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("took %s", d)
+	}
+}
+
+// Every way to write a number of hours and minutes, from the 14:00:30 of
+// testNow. "5 hours" is the length of a window and must not become its name.
+func TestParseDurations(t *testing.T) {
+	for want, texts := range map[time.Duration][]string{
+		5 * time.Hour: {"5h", "5 h", "5hr", "5 hrs", "5 hour", "5 hours", "5hours", "5-hour", "five hours", "five hour", "Five Hours.", "300 minutes",
+			"5 hours from now"},
+		15 * time.Hour:                {"15 hours", "15 hour", "15h", "fifteen hours"},
+		25 * time.Hour:                {"25 hours", "25 hour", "1 day and 1 hour", "1d1h", "twenty-five hours", "twenty five hours"},
+		45 * time.Hour:                {"45 hours", "forty-five hours"},
+		time.Hour:                     {"an hour", "1 hour", "one hour", "60 min", "sixty minutes"},
+		90 * time.Minute:              {"90m", "90 minutes", "90-minute", "1.5h", "1,5 hours", "1h30", "1h 30m", "1h, 30m", "1 hour and 30 minutes", "one and a half hours", "an hour and a half", "1 hour and a half", "ninety mins"},
+		150 * time.Minute:             {"2.5h", "2h30m", "2h30", "two hours and thirty minutes", "2 and a half hours"},
+		30 * time.Minute:              {"half an hour", "30 min.", "thirty minutes", "0.5h"},
+		15 * time.Minute:              {"a quarter of an hour", "15 mins", "0.25 hours"},
+		time.Minute:                   {"1m", "a minute", "1 min", "one minute"},
+		29 * time.Hour:                {"1 day and 5 hours", "a day and five hours"},
+		2*time.Hour + 5*time.Minute:   {"2h5", "2h05", "2 hours 5 minutes"},
+		10*time.Minute + 24*time.Hour: {"1 day 10 minutes"},
+	} {
+		for _, text := range texts {
+			for _, ask := range []string{"wake me in " + text, "wake me in " + text + ": 5 hours of work", "please wake me after " + text} {
+				got := Parse(ask, testNow)
+				if at := testNow.Add(want + 30*time.Second); got.Verb != VerbWake || got.Bucket != store.BucketTime || !got.At.Equal(at) {
+					t.Errorf("%q = %+v, want %s", ask, got, at)
+				}
+			}
+		}
+	}
+}
+
+func TestATimeTheClockSkips(t *testing.T) {
+	for _, c := range []struct {
+		zone     string
+		now      time.Time
+		ask, utc string
+	}{
+		{"Europe/Copenhagen", time.Date(2026, 3, 28, 21, 0, 0, 0, time.UTC), "wake me at 02:30", "2026-03-29T01:30:00Z"}, // 03:30
+		{"America/New_York", time.Date(2026, 3, 8, 3, 0, 0, 0, time.UTC), "wake me at 02:30", "2026-03-08T07:30:00Z"},    // 03:30
+		{"America/New_York", time.Date(2026, 3, 8, 3, 0, 0, 0, time.UTC), "wake me at 03:30", "2026-03-08T07:30:00Z"},
+		{"America/New_York", time.Date(2026, 3, 8, 3, 0, 0, 0, time.UTC), "wake me at 01:30", "2026-03-08T06:30:00Z"},
+		{"America/New_York", time.Date(2026, 3, 8, 3, 0, 0, 0, time.UTC), "wake me at 2026-03-08 02:00", "2026-03-08T07:00:00Z"},
+	} {
+		loc, err := time.LoadLocation(c.zone)
+		if err != nil {
+			t.Skip(err)
+		}
+		if got := Parse(c.ask, c.now.In(loc)); got.At.UTC().Format(time.RFC3339) != c.utc {
+			t.Errorf("%s in %s = %s, want %s", c.ask, c.zone, got.At, c.utc)
+		}
+	}
+}
+
+// The second request would otherwise pass for the note of the first.
+func TestOneRequestPerMessage(t *testing.T) {
+	for _, text := range []string{
+		"wake me on reset\nwake me on week reset", "wake me on reset\r\n\r\ncancel 12", "wake me on reset: go on\n- wake me at 15:30: look",
+		"wake me on reset\nthen\nwake me in 2h", "list\ncancel", "left\nlist", "cancel 5h\nwake me today at 13:00",
+	} {
+		if got := Parse(text, testNow); got.Verb != VerbSeveral {
+			t.Errorf("%q = %+v", text, got)
+		}
+	}
+	for _, text := range []string{"wake me on reset\nThen list the open files\nand cancel the build", "wake me on reset: cancel the build"} {
+		if got := Parse(text, testNow); got.Verb != VerbWake || got.Note == "" {
+			t.Errorf("%q = %+v", text, got)
+		}
 	}
 }
