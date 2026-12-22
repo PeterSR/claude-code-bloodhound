@@ -176,25 +176,40 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("read %s: %w", m.name, err)
 		}
-		tx, err := s.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
-			_ = tx.Rollback()
+		if err := s.applyMigration(ctx, m.version, string(body)); err != nil {
 			return fmt.Errorf("apply %s: %w", m.name, err)
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO schema_migrations (version) VALUES (?)`, m.version,
-		); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("record %s: %w", m.name, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit %s: %w", m.name, err)
 		}
 	}
 	return nil
+}
+
+// applyMigration applies one migration, unless another process did meanwhile. The
+// write lock comes first, so that this is still true when it is applied.
+func (s *Store) applyMigration(ctx context.Context, version int, body string) error {
+	conn, err := s.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	// Does nothing after the commit.
+	defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`) }()
+	var done bool
+	if err := conn.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version >= ?)`, version,
+	).Scan(&done); err != nil || done {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, body); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES (?)`, version); err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, `COMMIT`)
+	return err
 }
 
 // parseMigrationVersion extracts the leading integer from filenames like
