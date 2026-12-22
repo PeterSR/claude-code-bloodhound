@@ -1,0 +1,180 @@
+package announce
+
+import (
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	ccsock "github.com/PeterSR/claude-code-socket-transport"
+
+	"github.com/PeterSR/claude-code-bloodhound/internal/store"
+	"github.com/PeterSR/claude-code-bloodhound/internal/usage"
+)
+
+// databaseTimeline runs one account through the real pass: readings, refusals and
+// wakeups in a database, and a session that listens. It looks every five minutes,
+// after each reading, and opens the database anew now and then. This file knows
+// nothing of how the pass decides, so that it also runs on versions before.
+type databaseTimeline struct {
+	t       *testing.T
+	s       *store.Store
+	sess    ccsock.Session
+	r       *rand.Rand
+	windows map[string][]trueWindow
+	opt     Options
+	// asks makes a request now and then, when it is set.
+	asks func(d *databaseTimeline, t int64)
+	// sent is called for every message.
+	sent func(t int64, text string)
+	// promised is called for every promise.
+	promised func(t int64, bucket string, window int)
+}
+
+func (d *databaseTimeline) reading(t int64) {
+	five, week := windowAt(d.windows["session"], t), windowAt(d.windows["week"], t)
+	r := usage.Result{OK: true, Source: usage.SourceAPI, FetchedAt: time.UnixMilli(clock(t))}
+	shows := func(ws []trueWindow, i int) (*int, *time.Time) {
+		if i < 0 {
+			return nil, nil
+		}
+		end := ws[i].end
+		if t < ws[i].corrected {
+			end += ws[i].wrong
+		}
+		pct, at := min(100, int(ws[i].raw(t)+d.r.Float64())), time.UnixMilli(clock(end))
+		if pct > 25 && chance(d.r, 0.004) {
+			pct = d.r.IntN(4)
+		}
+		return &pct, &at
+	}
+	r.SessionPct, r.SessionResetAt = shows(d.windows["session"], five)
+	r.WeekPct, r.WeekResetAt = shows(d.windows["week"], week)
+	if _, err := d.s.RecordUsage(d.t.Context(), 1, r, nil); err != nil {
+		d.t.Fatal(err)
+	}
+	for bucket, p := range map[string]struct {
+		pct *int
+		end *time.Time
+	}{"session": {r.SessionPct, r.SessionResetAt}, "week": {r.WeekPct, r.WeekResetAt}} {
+		if p.pct == nil || *p.pct < 85 || p.end.Sub(r.FetchedAt) > armHorizon || !p.end.After(r.FetchedAt) || t/5%12 != 0 {
+			continue
+		}
+		if err := armAt(d.t.Context(), d.s, d.sess, r.FetchedAt, armPlan{Bucket: bucket, At: *p.end, Reason: "why"}); err != nil {
+			d.t.Fatal(err)
+		}
+		if d.promised != nil {
+			d.promised(t, bucket, windowAt(d.windows[bucket], t))
+		}
+	}
+}
+
+func (d *databaseTimeline) refusals(t int64) {
+	for _, bucket := range []string{"session", "week", ""} {
+		of := bucket
+		if bucket == "" { // the limit of one model, say
+			of = "week"
+		}
+		i := windowAt(d.windows[of], t)
+		if i < 0 || !chance(d.r, 0.2) || bucket != "" && d.windows[of][i].raw(t) < 100 || bucket == "" && !chance(d.r, 0.05) {
+			continue
+		}
+		if _, err := d.s.DB.Exec(`INSERT INTO quota_signals (session_uuid, ts_unix_ms, kind, bucket, reset_ts_unix_ms, account_id) VALUES (?, ?, 'rate_limited', ?, ?, 1)`,
+			"x"+bucket, clock(t)-int64(d.r.IntN(240000)), bucket, clock(d.windows[of][i].end)); err != nil {
+			d.t.Fatal(err)
+		}
+	}
+}
+
+func (d *databaseTimeline) run(length int64) {
+	dark, off := spans(d.r, 3, 400), spans(d.r, 2, 600)
+	for t := int64(0); t < length; t += 5 {
+		if within(off, t) {
+			continue
+		}
+		if chance(d.r, 0.01) {
+			d.s.Close()
+			s, err := store.Open(d.t.Context())
+			if err != nil {
+				d.t.Fatal(err)
+			}
+			d.s = s
+		}
+		if !within(dark, t) {
+			d.reading(t)
+		}
+		d.refusals(t)
+		if d.asks != nil {
+			d.asks(d, t)
+		}
+		opt := d.opt
+		opt.Now = time.UnixMilli(clock(t) + 30000)
+		rec := &recordingSender{}
+		opt.Sender = rec
+		st, err := Run(d.t.Context(), d.s, opt)
+		if err != nil || len(st.Errors) > 0 {
+			d.t.Fatal(err, st.Errors)
+		}
+		for _, text := range rec.sent {
+			d.sent(t, text)
+		}
+	}
+	d.s.Close()
+}
+
+func newDatabaseTimeline(t *testing.T, seed uint64) *databaseTimeline {
+	d := &databaseTimeline{t: t, r: rand.New(rand.NewPCG(seed, 2)), windows: map[string][]trueWindow{}}
+	d.s, _ = announceStore(t)
+	d.sess = listening(t, "session-abc12345")
+	d.opt.Gate = onMachine(t, d.sess)
+	for _, b := range []string{"session", "week"} {
+		d.windows[b], _ = trueWindows(d.r, b)
+		if b == "week" { // near its end, which is where it matters
+			shift := d.windows[b][0].end - 600 - d.r.Int64N(900)
+			for i := range d.windows[b] {
+				w := &d.windows[b][i]
+				w.start, w.closes, w.end, w.corrected = w.start-shift, w.closes-shift, w.end-shift, 0
+				if w.given > 0 {
+					w.given = max(1, w.given-shift)
+				}
+			}
+		}
+	}
+	return d
+}
+
+// The pass over a real database, with requests as well. Each wakeup goes out at
+// most once and into no window that is full, unless it was full when it was asked
+// for, and all of it still does when the database is opened anew.
+func TestPassesOverADatabase(t *testing.T) {
+	timelines := uint64(4)
+	if testing.Short() {
+		timelines = 1
+	}
+	sent := 0
+	for seed := range timelines {
+		d := newDatabaseTimeline(t, seed)
+		d.asks = askInDatabase
+		notes := map[string]int{}
+		d.sent = func(at int64, text string) {
+			sent++
+			for _, line := range strings.Split(text, "\n") {
+				if _, note, ok := strings.Cut(line, "quoted: "); ok {
+					if notes[note]++; notes[note] > 1 {
+						t.Errorf("timeline %d, minute %d: %s was sent twice", seed, at, note)
+					}
+				}
+			}
+			if strings.Contains(text, "has reopened") && !slices.ContainsFunc([]string{"session", "week"}, func(b string) bool {
+				return slices.ContainsFunc(d.windows[b], func(w trueWindow) bool { return w.closes > 0 && w.closes <= at })
+			}) {
+				t.Errorf("timeline %d, minute %d: nothing has reopened yet:\n%s", seed, at, text)
+			}
+		}
+		d.run(2 * 1440)
+	}
+	if sent < int(timelines) {
+		t.Errorf("only %d messages", sent)
+	}
+}

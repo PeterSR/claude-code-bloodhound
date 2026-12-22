@@ -38,10 +38,11 @@ reopens, or the time it named comes, bloodhound writes to it again.
 This is the only thing bloodhound does that outlives the message that caused
 it, so it is worth being able to see. Pending rows are promises not yet kept.
 "sent, not confirmed" means that the session may have read it and never said so,
-for example because it was stopped. It is not sent again.
-Resolved ones say how they ended: delivered, superseded by a window that was
-still shut, or expired because nothing was reachable before the reason went
-stale.`,
+for example because it was stopped. It is not sent again. A pending wakeup whose
+session could not work now says which window is full, and until when.
+Resolved ones say how they ended: delivered, cancelled, superseded by a window
+that was still shut, or expired because nothing was reachable before the reason
+went stale.`,
 	Args: cobra.NoArgs,
 	RunE: runWakeups,
 }
@@ -140,8 +141,8 @@ func runWakeups(cmd *cobra.Command, args []string) error {
 		state := r.Outcome
 		if state == "" {
 			state = "pending"
-			if r.Attempts > 0 {
-				state = fmt.Sprintf("pending (%d tries: %s)", r.Attempts, r.Note)
+			if r.Note != "" {
+				state = fmt.Sprintf("pending (%s)", r.Note)
 			}
 		}
 		if state == store.WakeupUnconfirmed {

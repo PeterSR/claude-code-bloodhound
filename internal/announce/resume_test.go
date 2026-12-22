@@ -9,7 +9,6 @@ import (
 
 	ccsock "github.com/PeterSR/claude-code-socket-transport"
 
-	"github.com/PeterSR/claude-code-bloodhound/internal/events"
 	"github.com/PeterSR/claude-code-bloodhound/internal/notify"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 )
@@ -67,7 +66,7 @@ func promised(t *testing.T, s *store.Store, ctx context.Context, session, bucket
 		Reason:      "Budget: myapp has 4.0% of its 20% 5h allowance left.",
 		ArmedMS:     armed.UnixMilli(),
 		DueMS:       armed.Add(due).UnixMilli(),
-		ExpireMS:    armed.Add(due + resumeGrace).UnixMilli(),
+		ExpireMS:    armed.Add(due + store.PromiseGrace).UnixMilli(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -282,9 +281,7 @@ func TestAResetOnAnotherAccountWakesNobody(t *testing.T) {
 		account int64
 		want    int
 	}{{mine + 1, 0}, {mine, 1}} {
-		if _, err := events.AppendTx(ctx, s.DB, now.UnixMilli(), "window.reset", events.Scope{Bucket: "session", Account: c.account}, nil); err != nil {
-			t.Fatal(err)
-		}
+		reopens(t, s, ctx, c.account, now.Add(-2*time.Minute))
 		st, err := Run(ctx, s, Options{Now: now, Sender: &recordingSender{}, Gate: gate})
 		if err != nil {
 			t.Fatal(err)

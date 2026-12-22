@@ -13,8 +13,6 @@ import (
 	ccsock "github.com/PeterSR/claude-code-socket-transport"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/account"
-	"github.com/PeterSR/claude-code-bloodhound/internal/api/routes"
-	"github.com/PeterSR/claude-code-bloodhound/internal/events"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 	"github.com/PeterSR/claude-code-bloodhound/internal/usage"
 )
@@ -147,32 +145,4 @@ func TestSeveralRequestsChangeNothing(t *testing.T) {
 		t.Errorf("done: %+v", m.pending())
 	}
 	has(t, got, "Nothing was changed", "one request per message")
-}
-
-// A poll that is written down while the limits are being read can bring the
-// reset that a request is about to wait for.
-func TestAReadingDuringTheRequestIsNotTakenForALaterOne(t *testing.T) {
-	m := newMachine(t, "work")
-	now := time.Now()
-	m.reading("work", now, 42, now.Add(time.Hour))
-	real := compute
-	t.Cleanup(func() { compute = real })
-	calls := 0
-	var during int64
-	compute = func(ctx context.Context, s *store.Store, acct int64, at time.Time) (*routes.NowResponse, error) {
-		pool, err := real(ctx, s, acct, at)
-		if calls++; calls == 1 {
-			var aerr error
-			if during, aerr = events.AppendTx(ctx, s.DB, now.UnixMilli(), "window.reset", events.Scope{Bucket: "session", Account: acct}, nil); aerr != nil {
-				t.Fatal(aerr)
-			}
-		}
-		return pool, err
-	}
-	if r, ok := m.at(now, "wake me on reset"); !ok {
-		t.Fatal(r)
-	}
-	if p := m.pending(); calls != 2 || len(p) != 1 || p[0].AfterEventID != during {
-		t.Errorf("read %d times, pending %+v, want it to come after event %d", calls, p, during)
-	}
 }

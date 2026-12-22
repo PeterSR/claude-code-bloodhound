@@ -159,22 +159,54 @@ func TestASessionCancelsOnlyItsOwn(t *testing.T) {
 	}
 }
 
-func TestAHeldWakeupKeepsItsGraceAfterTheHold(t *testing.T) {
+func TestAnUpdateNeedsTheWakeupItWasMadeFrom(t *testing.T) {
 	s, ctx := budgetStore(t)
-	now := time.Now()
-	w, err := s.RequestWakeup(ctx, aRequest("session-abc12345", BucketTime, now, 0, ""))
+	w, err := s.RequestWakeup(ctx, aRequest("session-abc12345", "session", time.Now(), time.Hour, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
-	until := now.Add(96 * time.Hour).UnixMilli()
-	for range 3 { // every pass while it is held
-		if err := s.HoldWakeup(ctx, w.ID, until, "held"); err != nil {
+	moved := w
+	moved.DueMS, moved.SinceMS, moved.PeakPct, moved.ExpireMS, moved.Note = w.DueMS+1, w.SinceMS+2, 3, w.ExpireMS+4, "why"
+	if err := s.UpdateWakeup(ctx, w, moved); err != nil {
+		t.Fatal(err)
+	}
+	again := w // read before that, and so out of date
+	again.Note = "late"
+	if err := s.UpdateWakeup(ctx, w, again); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.PendingWakeups(ctx); len(p) != 1 || p[0] != moved {
+		t.Errorf("pending = %+v, want %+v", p, moved)
+	}
+}
+
+func TestCancelledIsNotExpired(t *testing.T) {
+	s, ctx := budgetStore(t)
+	for i := range 3 {
+		w, err := s.RequestWakeup(ctx, aRequest("session-abc12345", "session", time.Now(), time.Hour, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch i {
+		case 0:
+			_, err = s.CancelWakeupFor(ctx, w.SessionUUID, w.ID, 1)
+		case 1:
+			_, err = s.CancelWakeups(ctx, w.SessionUUID, 1)
+		case 2:
+			_, err = s.CancelWakeups(ctx, "", 1)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	pending, _ := s.PendingWakeups(ctx)
-	if want := until; len(pending) != 1 || pending[0].ExpireMS != want || pending[0].DueMS != w.DueMS {
-		t.Errorf("pending = %+v, want expiry %d", pending, want)
+	rows, _ := s.RecentWakeups(ctx, 5)
+	for _, w := range rows {
+		if w.Outcome != WakeupCancelled {
+			t.Errorf("outcome = %q", w.Outcome)
+		}
+	}
+	if len(rows) != 3 {
+		t.Errorf("%d rows", len(rows))
 	}
 }
 
@@ -336,6 +368,11 @@ func TestAClaimedWakeupIsNeverClaimedAgain(t *testing.T) {
 	stale.DueMS--
 	if claim(stale) != 0 {
 		t.Error("claimed with a deadline it no longer has")
+	}
+	stale = w
+	stale.AskedMS--
+	if claim(stale) != 0 {
+		t.Error("claimed as it was before it was asked for again")
 	}
 	if claim(w) != 1 || claim(w) != 0 {
 		t.Error("not claimed exactly once")

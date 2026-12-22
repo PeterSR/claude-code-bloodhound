@@ -13,9 +13,18 @@ ALTER TABLE session_wakeups ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE session_wakeups ADD COLUMN asked_ms INTEGER NOT NULL DEFAULT 0;
 -- What the session wants to read when it is woken, in its own words.
 ALTER TABLE session_wakeups ADD COLUMN ask_note TEXT NOT NULL DEFAULT '';
--- The newest event when a request was noted. A window.reset after it is the one
--- waited for, also when its reading was taken just before the request.
-ALTER TABLE session_wakeups ADD COLUMN after_event_id INTEGER NOT NULL DEFAULT 0;
+-- When the window waited for was last seen running. One that began later is
+-- another window. On rows from before, it was running since it began.
+ALTER TABLE session_wakeups ADD COLUMN since_ms INTEGER NOT NULL DEFAULT 0;
+UPDATE session_wakeups
+   SET since_ms = MAX(armed_ms, due_ms - CASE bucket WHEN 'week' THEN 604800000 ELSE 18000000 END);
+-- The highest percentage of that window since the wakeup was noted. The provider
+-- sometimes gives usage back within a window, which then has room again.
+ALTER TABLE session_wakeups ADD COLUMN peak_pct INTEGER NOT NULL DEFAULT 0;
+-- When the windows end that were full already as the session asked, 0 when they
+-- were not. The session could work then, so these do not hold its wakeup back.
+ALTER TABLE session_wakeups ADD COLUMN full_session_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session_wakeups ADD COLUMN full_week_ms INTEGER NOT NULL DEFAULT 0;
 
 -- A session can wait for several moments on the clock (bucket 'at'), but still
 -- only once for each window of an account. One conversation can be open on two

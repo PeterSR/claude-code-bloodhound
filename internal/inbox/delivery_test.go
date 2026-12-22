@@ -20,7 +20,6 @@ import (
 	ccsock "github.com/PeterSR/claude-code-socket-transport"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/announce"
-	"github.com/PeterSR/claude-code-bloodhound/internal/events"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 	"github.com/PeterSR/claude-code-bloodhound/internal/usage"
 )
@@ -182,17 +181,17 @@ func TestTwoPassesAtOnceSendOneMessage(t *testing.T) {
 // Extra usage was turned on, or a bigger plan bought: the session works, or it
 // could not have asked.
 func TestARefusalFromBeforeTheRequestDoesNotHoldIt(t *testing.T) {
-	for bucket, says := range map[string]string{
-		"week": "The week window refused a request 1h ago, until",
-		"":     "A request was refused 1h ago, until",
-	} {
+	for _, bucket := range []string{"week", ""} {
 		m := newMachine(t, "work")
 		now := time.Now()
 		m.tick("work")
 		c := m.session("work", "session-abc12345")
-		m.reading("work", now, 42, now.Add(time.Hour))
+		m.reading("work", now.Add(-2*time.Hour), 42, now.Add(time.Hour))
 		m.refusal("work", bucket, now.Add(-time.Hour), now.Add(70*time.Hour))
-		has(t, c.ask("wake me in 2h: look at the deploy"), "Noted", says, "This wakeup does not wait for that.")
+		got := c.ask("wake me in 2h: look at the deploy")
+		if says := strings.Contains(got, "The week window is full until") && strings.Contains(got, "This wakeup does not wait for that."); says != (bucket == "week") {
+			t.Errorf("bucket %q: %s", bucket, got)
+		}
 		if st := m.run(now.Add(3 * time.Hour)); st.Resumed != 1 {
 			t.Errorf("bucket %q: %v", bucket, st.Skipped)
 			continue
@@ -204,7 +203,7 @@ func TestARefusalFromBeforeTheRequestDoesNotHoldIt(t *testing.T) {
 // Also when it is the window waited for, and nothing but the clock says that it
 // reopened.
 func TestARefusalAfterTheRequestHoldsIt(t *testing.T) {
-	for _, bucket := range []string{"session", "week", ""} {
+	for _, bucket := range []string{"session", "week"} {
 		m := newMachine(t, "work")
 		now := time.Now()
 		m.tick("work")
@@ -215,6 +214,9 @@ func TestARefusalAfterTheRequestHoldsIt(t *testing.T) {
 		if st := m.run(now.Add(61 * time.Minute)); st.Resumed != 0 {
 			t.Errorf("bucket %q: woken into the refusal", bucket)
 			continue
+		}
+		if bucket == "week" {
+			has(t, c.ask("list"), "the week window is full until", now.Add(2*time.Hour).Format("15:04 MST"))
 		}
 		if st := m.run(now.Add(121 * time.Minute)); st.Resumed != 1 {
 			t.Errorf("bucket %q: not woken after it: %v", bucket, st.Skipped)
@@ -259,7 +261,7 @@ func TestAWindowThatFillsUpHoldsAWakeup(t *testing.T) {
 	}{
 		{"filled up since", 30, []int{60, 100}, true},
 		{"full all the time", 100, []int{100, 100}, false},
-		{"full, then not, then full", 100, []int{90, 100}, true},
+		{"full, then not, then full, but the same window", 100, []int{90, 100}, false},
 		{"not full", 30, []int{99, 99}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -268,7 +270,7 @@ func TestAWindowThatFillsUpHoldsAWakeup(t *testing.T) {
 			sess := m.session("work", "session-abc12345")
 			m.both("work", now, 42, now.Add(time.Hour), c.asked, weekReset)
 			got := sess.ask("wake me on reset: go on")
-			if says := strings.Contains(got, "The week window is at 100%, until") && strings.Contains(got, "This wakeup does not wait for that."); says != (c.asked == 100) {
+			if says := strings.Contains(got, "The week window is full until") && strings.Contains(got, "This wakeup does not wait for that."); says != (c.asked == 100) {
 				t.Errorf("reply: %s", got)
 			}
 			for i, pct := range c.later {
@@ -384,7 +386,7 @@ func TestSilenceIsAnnounced(t *testing.T) {
 }
 
 // The early reset of a window that was refused before it.
-func TestAResetOnRecordEndsARefusal(t *testing.T) {
+func TestAnotherWindowEndsARefusal(t *testing.T) {
 	m := newMachine(t, "work")
 	now := time.Now()
 	m.tick("work")
@@ -392,10 +394,7 @@ func TestAResetOnRecordEndsARefusal(t *testing.T) {
 	m.reading("work", now, 42, now.Add(3*time.Hour))
 	has(t, c.ask("wake me on reset"), "Noted")
 	m.refusal("work", "session", now.Add(10*time.Minute), now.Add(3*time.Hour))
-	if _, err := events.AppendTx(context.Background(), m.s.DB, now.Add(20*time.Minute).UnixMilli(), "window.reset",
-		events.Scope{Bucket: "session", Account: m.accountID("work")}, nil); err != nil {
-		t.Fatal(err)
-	}
+	m.reading("work", now.Add(20*time.Minute), 1, now.Add(5*time.Hour+15*time.Minute))
 	if st := m.run(now.Add(21 * time.Minute)); st.Resumed != 1 {
 		t.Fatalf("not woken: %v", st.Skipped)
 	}

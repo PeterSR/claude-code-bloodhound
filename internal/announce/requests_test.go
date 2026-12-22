@@ -19,14 +19,10 @@ import (
 
 func asked(t *testing.T, s *store.Store, ctx context.Context, session, bucket string, at time.Time, due time.Duration, note string) store.SessionWakeup {
 	t.Helper()
-	last, err := events.MaxID(ctx, s.DB)
-	if err != nil {
-		t.Fatal(err)
-	}
 	w, err := s.RequestWakeup(ctx, store.SessionWakeup{
 		SessionUUID: session, Cwd: "/home/dev/myapp", Bucket: bucket, AccountID: 1,
 		AskedMS: at.UnixMilli(), DueMS: at.Add(due).UnixMilli(),
-		ExpireMS: at.Add(due + store.RequestGrace).UnixMilli(), AskNote: note, AfterEventID: last,
+		ExpireMS: at.Add(due + store.RequestGrace).UnixMilli(), AskNote: note,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -48,11 +44,24 @@ func pass(t *testing.T, s *store.Store, ctx context.Context, opt Options) (Stats
 	return st, rec.sent
 }
 
-func reset(t *testing.T, s *store.Store, ctx context.Context, bucket string, at time.Time) {
+// reads records what a poll of an account said. A nil reset is a window that has
+// not begun.
+func reads(t *testing.T, s *store.Store, ctx context.Context, acct int64, at time.Time, five int, fiveEnd *time.Time, week int, weekEnd time.Time) {
 	t.Helper()
-	if _, err := events.AppendTx(ctx, s.DB, at.UnixMilli(), "window.reset", events.Scope{Bucket: bucket, Account: 1}, nil); err != nil {
+	r := usage.Result{OK: true, Source: usage.SourceAPI, FetchedAt: at, WeekPct: &week, WeekResetAt: &weekEnd}
+	if fiveEnd != nil {
+		r.SessionPct, r.SessionResetAt = &five, fiveEnd
+	}
+	if _, err := s.RecordUsage(ctx, acct, r, nil); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// reopens records a reading that shows a 5h window which began at.
+func reopens(t *testing.T, s *store.Store, ctx context.Context, acct int64, at time.Time) {
+	t.Helper()
+	end := at.Add(5 * time.Hour)
+	reads(t, s, ctx, acct, at.Add(time.Minute), 1, &end, 30, at.Add(72*time.Hour))
 }
 
 func refuse(t *testing.T, s *store.Store, ctx context.Context, bucket string, at, until time.Time, overage bool) {
@@ -158,17 +167,19 @@ func TestEverythingDueForASessionIsOneMessage(t *testing.T) {
 }
 
 // The wakeup would start a turn that is refused, and take the note with it.
-func TestARequestWaitsWhileAnotherWindowRefusesRequests(t *testing.T) {
+func TestARequestWaitsWhileAWindowRefusesRequests(t *testing.T) {
 	for _, c := range []struct {
 		name, refused string
+		until         time.Duration
 		overage       bool
+		early         bool
 		held          bool
 	}{
-		{"the week is used up", "week", false, true},
-		{"a window without a name is used up", "", false, true},
-		{"the window itself is used up", "session", false, true},
-		{"the week is billed as extra usage", "week", true, false},
-		{"the window itself, which has reopened early", "early", false, false},
+		{"the week is used up", "week", 50 * time.Hour, false, false, true},
+		{"a refusal without a window is no evidence", "", 50 * time.Hour, false, false, false},
+		{"the window itself is used up", "session", 2 * time.Hour, false, false, true},
+		{"the week is billed as extra usage", "week", 50 * time.Hour, true, false, false},
+		{"the window itself, which has reopened early", "session", 2 * time.Hour, false, true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, ctx := announceStore(t)
@@ -176,12 +187,10 @@ func TestARequestWaitsWhileAnotherWindowRefusesRequests(t *testing.T) {
 			sess := listening(t, "session-abc12345")
 			gate := onMachine(t, sess)
 			w := asked(t, s, ctx, sess.SessionID, "session", now.Add(-time.Hour), time.Hour, "go on")
-			reopens := now.Add(50 * time.Hour)
-			if c.refused == "early" {
-				refuse(t, s, ctx, "session", now.Add(-10*time.Minute), reopens, false)
-				reset(t, s, ctx, "session", now.Add(-5*time.Minute))
-			} else {
-				refuse(t, s, ctx, c.refused, now.Add(-10*time.Minute), reopens, c.overage)
+			until := now.Add(c.until)
+			refuse(t, s, ctx, c.refused, now.Add(-10*time.Minute), until, c.overage)
+			if c.early {
+				reopens(t, s, ctx, 1, now.Add(-5*time.Minute))
 			}
 			_, sent := pass(t, s, ctx, Options{Now: now, Gate: gate})
 			if held := len(sent) == 0; held != c.held {
@@ -190,13 +199,16 @@ func TestARequestWaitsWhileAnotherWindowRefusesRequests(t *testing.T) {
 			if !c.held {
 				return
 			}
-			// Two days later it is not stale, because it was held.
-			_, sent = pass(t, s, ctx, Options{Now: reopens.Add(time.Minute), Gate: gate})
-			if len(sent) != 1 || !strings.Contains(sent[0], "go on") || !strings.Contains(sent[0], "late") {
-				t.Errorf("after the week reopened: %v", sent)
+			if got := outcomeOf(t, s, ctx, w.ID); c.refused == "week" && !strings.Contains(got.Note, "the week window is full until") {
+				t.Errorf("note = %q", got.Note)
 			}
-			if got := outcomeOf(t, s, ctx, w.ID); got.Outcome != store.WakeupDelivered {
-				t.Errorf("outcome = %q", got.Outcome)
+			// Two days later it is not stale, because it was held.
+			_, sent = pass(t, s, ctx, Options{Now: until.Add(time.Minute), Gate: gate})
+			if len(sent) != 1 || !strings.Contains(sent[0], "go on") || strings.Contains(sent[0], "late") != (c.refused == "week") {
+				t.Errorf("after it reopened: %v", sent)
+			}
+			if got := outcomeOf(t, s, ctx, w.ID); got.Outcome != store.WakeupDelivered || got.Note != "" {
+				t.Errorf("outcome = %q, note %q", got.Outcome, got.Note)
 			}
 		})
 	}
@@ -219,8 +231,8 @@ func TestALateRequestWaitsForTheWindowAfterItsOwn(t *testing.T) {
 	}
 }
 
-// The log is read as far back as the oldest wakeup that waits. A reset from
-// before a younger one is not what that one waits for.
+// A reading from before a wakeup was noted is not news to it, and a
+// window.reset event says nothing at all.
 func TestAnOldResetDoesNotWakeANewerWakeup(t *testing.T) {
 	for _, kind := range []string{"request", "promise"} {
 		t.Run(kind, func(t *testing.T) {
@@ -229,30 +241,19 @@ func TestAnOldResetDoesNotWakeANewerWakeup(t *testing.T) {
 			a, b := listening(t, "session-abc12345"), listening(t, "session-def67890")
 			gate := onMachine(t, a, b)
 			promised(t, s, ctx, a.SessionID, "week", now.Add(-5*time.Hour), 24*time.Hour)
-			reset(t, s, ctx, "session", now.Add(-2*time.Hour))
+			reopens(t, s, ctx, 1, now.Add(-2*time.Hour))
 			if kind == "request" {
 				asked(t, s, ctx, b.SessionID, "session", now.Add(-time.Hour), 4*time.Hour, "")
 			} else {
 				promised(t, s, ctx, b.SessionID, "session", now.Add(-time.Hour), 4*time.Hour)
 			}
+			if _, err := events.AppendTx(ctx, s.DB, now.UnixMilli(), "window.reset", events.Scope{Bucket: "session", Account: 1}, nil); err != nil {
+				t.Fatal(err)
+			}
 			if _, sent := pass(t, s, ctx, Options{Now: now, Gate: gate}); len(sent) != 0 {
 				t.Errorf("woken by a reset from before it asked: %v", sent)
 			}
 		})
-	}
-}
-
-// The reading was taken before the request and written down after it.
-func TestAResetRecordedWhileAskingStillCounts(t *testing.T) {
-	s, ctx := announceStore(t)
-	now := time.Now()
-	sess := listening(t, "session-abc12345")
-	gate := onMachine(t, sess)
-	reset(t, s, ctx, "week", now.Add(-time.Hour))
-	asked(t, s, ctx, sess.SessionID, "session", now.Add(-time.Minute), 3*time.Hour, "")
-	reset(t, s, ctx, "session", now.Add(-time.Minute-5*time.Second))
-	if _, sent := pass(t, s, ctx, Options{Now: now, Gate: gate}); len(sent) != 1 {
-		t.Errorf("sent %v", sent)
 	}
 }
 
@@ -278,38 +279,28 @@ func TestAResumedSessionIsWokenThroughItsLiveEntry(t *testing.T) {
 	}
 }
 
-// A promise is woken into a refusal no more than a request is, and what was
-// refused before it was made does not count either.
+// A promise is woken into a refusal no more than a request is. It proves nothing
+// about requests being accepted, so when it was refused does not matter.
 func TestAPromiseIsHeldByARefusal(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		at   time.Duration
-		held bool
-	}{{"after it", -10 * time.Minute, true}, {"before it", -2 * time.Hour, false}} {
-		t.Run(c.name, func(t *testing.T) {
-			s, ctx := announceStore(t)
-			now := time.Now()
-			sess := listening(t, "session-abc12345")
-			gate := onMachine(t, sess)
-			id := promised(t, s, ctx, sess.SessionID, "session", now.Add(-time.Hour), time.Hour)
-			reopens := now.Add(50 * time.Hour)
-			refuse(t, s, ctx, "week", now.Add(c.at), reopens, false)
-			_, sent := pass(t, s, ctx, Options{Now: now, Gate: gate})
-			if held := len(sent) == 0; held != c.held {
-				t.Fatalf("held = %v", held)
-			}
-			if !c.held {
-				return
-			}
-			// It goes stale as long after the hold as it would have after its
-			// own window.
-			if w := outcomeOf(t, s, ctx, id); w.ExpireMS != reopens.UnixMilli()+resumeGrace.Milliseconds() {
-				t.Errorf("expires %s after the week reopens", time.Duration(w.ExpireMS-reopens.UnixMilli())*time.Millisecond)
-			}
-			if _, sent = pass(t, s, ctx, Options{Now: reopens.Add(time.Minute), Gate: gate}); len(sent) != 1 {
-				t.Errorf("after the week reopened: %v", sent)
-			}
-		})
+	for _, before := range []time.Duration{10 * time.Minute, 2 * time.Hour} {
+		s, ctx := announceStore(t)
+		now := time.Now()
+		sess := listening(t, "session-abc12345")
+		gate := onMachine(t, sess)
+		id := promised(t, s, ctx, sess.SessionID, "session", now.Add(-time.Hour), time.Hour)
+		until := now.Add(50 * time.Hour)
+		refuse(t, s, ctx, "week", now.Add(-before), until, false)
+		if _, sent := pass(t, s, ctx, Options{Now: now, Gate: gate}); len(sent) != 0 {
+			t.Fatalf("refused %s before: %v", before, sent)
+		}
+		// It goes stale as long after the hold as it would have after its own
+		// window.
+		if w := outcomeOf(t, s, ctx, id); w.ExpireMS != until.UnixMilli()+store.PromiseGrace.Milliseconds() {
+			t.Errorf("expires %s after the week reopens", time.Duration(w.ExpireMS-until.UnixMilli())*time.Millisecond)
+		}
+		if _, sent := pass(t, s, ctx, Options{Now: until.Add(time.Minute), Gate: gate}); len(sent) != 1 {
+			t.Errorf("after the week reopened: %v", sent)
+		}
 	}
 }
 
@@ -343,7 +334,6 @@ func TestLowPriorityCarriesASessionThroughTheFiveHourWindowOnly(t *testing.T) {
 		held             bool
 	}{
 		{"session", "session-abc12345", false},
-		{"", "session-abc12345", false},
 		{"week", "session-abc12345", true},
 		{"session", "session-def67890", true},
 	} {
@@ -392,13 +382,11 @@ func TestAPromiseKeepsTheAccountItWasMadeFor(t *testing.T) {
 	if p, _ := s.PendingWakeups(ctx); len(p) != 1 || p[0].AccountID != 2 {
 		t.Fatalf("pending = %+v", p)
 	}
-	reset(t, s, ctx, "session", now.Add(-time.Minute)) // of account 1, which its newest turn is on
+	reopens(t, s, ctx, 1, now.Add(-2*time.Minute)) // which its newest turn is on
 	if _, sent := pass(t, s, ctx, Options{Now: now, Gate: gate}); len(sent) != 0 {
 		t.Errorf("woken by a reset of another account: %v", sent)
 	}
-	if _, err := events.AppendTx(ctx, s.DB, now.UnixMilli(), "window.reset", events.Scope{Bucket: "session", Account: 2}, nil); err != nil {
-		t.Fatal(err)
-	}
+	reopens(t, s, ctx, 2, now.Add(-2*time.Minute))
 	if _, sent := pass(t, s, ctx, Options{Now: now, Gate: gate}); len(sent) != 1 || !strings.Contains(sent[0], "has reopened") {
 		t.Errorf("sent %v", sent)
 	}
@@ -411,7 +399,7 @@ func TestAskingAgainForgetsTheResetBefore(t *testing.T) {
 	sess := listening(t, "session-abc12345")
 	gate := onMachine(t, sess)
 	asked(t, s, ctx, sess.SessionID, "session", now.Add(-2*time.Hour), time.Hour, "")
-	reset(t, s, ctx, "session", now.Add(-time.Hour))
+	reopens(t, s, ctx, 1, now.Add(-time.Hour))
 	asked(t, s, ctx, sess.SessionID, "session", now.Add(-time.Minute), 4*time.Hour, "")
 	if _, sent := pass(t, s, ctx, Options{Now: now, Gate: gate}); len(sent) != 0 {
 		t.Errorf("woken by the reset before: %v", sent)
@@ -465,41 +453,76 @@ func TestWhatAFailedSendLeavesBehind(t *testing.T) {
 	}
 }
 
-// The newest reading, when no reset is in the log.
-func TestSettleWindow(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	at := func(d time.Duration) *time.Time { v := now.Add(d); return &v }
-	zero, some := 0, 60
+// stopping is a sender during whose send the daemon is told to stop.
+type stopping struct{ stop context.CancelFunc }
+
+func (s stopping) Send(context.Context, notify.Target, string) (string, error) {
+	s.stop()
+	return "msg-id", nil
+}
+
+func TestASendIsWrittenDownWhileTheDaemonStops(t *testing.T) {
+	s, ctx := announceStore(t)
+	now := time.Now()
+	sess := listening(t, "session-abc12345")
+	w := asked(t, s, ctx, sess.SessionID, store.BucketTime, now.Add(-time.Hour), time.Hour, "")
+	running, stop := context.WithCancel(ctx)
+	defer stop()
+	_, _ = Run(running, s, Options{Now: now, Gate: onMachine(t, sess), Sender: stopping{stop}}) // what comes after the send may fail
+	if got := outcomeOf(t, s, ctx, w.ID); got.Outcome != store.WakeupDelivered {
+		t.Errorf("outcome %q, note %q", got.Outcome, got.Note)
+	}
+}
+
+// The grace counts from the end of the hold, and no pass has to see that end: a
+// day for a request, six hours for a promise.
+func TestTheGraceCountsFromTheEndOfAHold(t *testing.T) {
 	for _, c := range []struct {
-		name            string
-		read            time.Duration // the wakeup was asked for 2h ago and is due now
-		pct             *int
-		reset           *time.Time
-		reopened, moved bool
+		kind  string
+		after time.Duration
+		sent  bool
 	}{
-		{"same end", -time.Hour, &some, at(0), false, false},
-		{"ends later now", -time.Hour, &some, at(time.Hour), false, true},
-		{"said so before it was asked for", -3 * time.Hour, &some, at(time.Hour), false, false},
-		{"the window after it", -time.Second, &some, at(5*time.Hour - time.Second), true, false},
-		{"no window open", 0, nil, nil, true, false},
-		{"an unused window without an end", 0, &zero, nil, true, false},
-		{"no end given", 0, &some, nil, false, false},
-		{"no window open, but read before its end", -time.Hour, nil, nil, false, false},
+		{"request", 23 * time.Hour, true},
+		{"request", 25 * time.Hour, false},
+		{"promise", 5 * time.Hour, true},
+		{"promise", 7 * time.Hour, false},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			s, ctx := announceStore(t)
-			week := 30
-			if _, err := s.RecordUsage(ctx, 1, usage.Result{OK: true, Source: usage.SourceAPI, FetchedAt: now.Add(c.read), SessionPct: c.pct, SessionResetAt: c.reset, WeekPct: &week}, nil); err != nil {
-				t.Fatal(err)
-			}
-			w := asked(t, s, ctx, "session-abc12345", "session", now.Add(-2*time.Hour), 2*time.Hour, "")
-			reopened, moved, err := settleWindow(ctx, s, &w, false, now, false)
-			if err != nil || reopened != c.reopened || moved != c.moved {
-				t.Errorf("reopened %v, moved %v, %v", reopened, moved, err)
-			}
-			if p, _ := s.PendingWakeups(ctx); len(p) != 1 || p[0].DueMS != w.DueMS || p[0].ExpireMS != w.ExpireMS || (p[0].DueMS != now.UnixMilli()) != c.moved {
-				t.Errorf("pending = %+v, in hand %+v", p, w)
-			}
-		})
+		s, ctx := announceStore(t)
+		now := time.Now()
+		sess := listening(t, "session-abc12345")
+		gate := onMachine(t, sess)
+		until := now.Add(50 * time.Hour)
+		if c.kind == "request" {
+			asked(t, s, ctx, sess.SessionID, "session", now.Add(-time.Hour), time.Hour, "")
+		} else {
+			promised(t, s, ctx, sess.SessionID, "session", now.Add(-time.Hour), time.Hour)
+		}
+		refuse(t, s, ctx, "week", now.Add(-10*time.Minute), until, false)
+		if _, sent := pass(t, s, ctx, Options{Now: now, Gate: gate}); len(sent) != 0 {
+			t.Errorf("%s: not held: %v", c.kind, sent)
+		}
+		if _, sent := pass(t, s, ctx, Options{Now: until.Add(c.after), Gate: gate}); (len(sent) == 1) != c.sent {
+			t.Errorf("%s, %s after the hold: sent %v, want %v", c.kind, c.after, sent, c.sent)
+		}
+	}
+}
+
+// The first reading of a window can be the one that is warned about.
+func TestAPromiseNoticesRoomAfterASingleReading(t *testing.T) {
+	s, ctx := announceStore(t)
+	now := time.Now()
+	sess := listening(t, "session-abc12345")
+	gate := onMachine(t, sess)
+	end := now.Add(4 * time.Hour)
+	reads(t, s, ctx, 1, now, 95, &end, 30, now.Add(72*time.Hour))
+	if err := arm(ctx, s, sess, 1, now, armPlan{Bucket: "session", At: end, SeenMS: now.UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{0, 1} {
+		at := now.Add(time.Duration(i+1) * 5 * time.Minute)
+		reads(t, s, ctx, 1, at, 3, &end, 30, now.Add(72*time.Hour))
+		if _, sent := pass(t, s, ctx, Options{Now: at, Gate: gate}); len(sent) != want || want == 1 && !strings.Contains(sent[0], "has room again: it was read at 3%") {
+			t.Errorf("after %d low readings: %v", i+1, sent)
+		}
 	}
 }

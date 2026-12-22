@@ -28,6 +28,11 @@ const MaxTimedPerHour = 6
 // waiting for it: a laptop that was closed for the night still delivers it.
 const RequestGrace = 24 * time.Hour
 
+// PromiseGrace is how long after the window reopens a promise is still worth
+// keeping. Past it the wakeup would arrive with a stale reason attached, so
+// the promise is retired unkept rather than delivered late.
+const PromiseGrace = 6 * time.Hour
+
 // ErrTooManyWakeups is returned when a session waits for MaxTimedWakeups
 // moments already.
 var ErrTooManyWakeups = errors.New("too many wakeups are waiting for this session")
@@ -54,6 +59,8 @@ const (
 	// written, or the process died in between. It may have been read, so it is
 	// never sent again.
 	WakeupUnconfirmed = "unconfirmed"
+	// WakeupCancelled: the session or its user did not want it any more.
+	WakeupCancelled = "cancelled"
 )
 
 // SessionWakeup is one promise: this session, this window, this deadline.
@@ -80,8 +87,13 @@ type SessionWakeup struct {
 	AskedMS int64
 	// AskNote is what the session wants to read then, in its own words.
 	AskNote string
-	// AfterEventID is the newest event when the request was noted.
-	AfterEventID int64
+	// SinceMS is when the window waited for was last seen running.
+	SinceMS int64
+	// PeakPct is its highest percentage since the wakeup was noted.
+	PeakPct int
+	// FullSessionMS and FullWeekMS are when the windows end that were full
+	// already when the session asked, 0 for one that was not.
+	FullSessionMS, FullWeekMS int64
 }
 
 // Asked reports whether the session asked for this wakeup itself.
@@ -91,13 +103,13 @@ func (w SessionWakeup) Asked() bool { return w.AskedMS > 0 }
 // which it can have done for one the session asked for as well.
 func (w SessionWakeup) Promised() bool { return !w.Asked() || w.Reason != "" }
 
-// SinceMS is when the wakeup was last asked for, or promised if it never was.
-// What happened to the account before that is no reason to hold it back.
-func (w SessionWakeup) SinceMS() int64 {
+// Grace is how long after the first moment it could have gone out the wakeup is
+// still worth sending.
+func (w SessionWakeup) Grace() time.Duration {
 	if w.Asked() {
-		return w.AskedMS
+		return RequestGrace
 	}
-	return w.ArmedMS
+	return PromiseGrace
 }
 
 // Armed returns the moment the promise was made.
@@ -123,19 +135,26 @@ func (s *Store) ArmWakeup(ctx context.Context, w SessionWakeup) (int64, error) {
 	if err := s.adoptWakeup(ctx, w); err != nil {
 		return 0, err
 	}
+	if w.SinceMS == 0 {
+		w.SinceMS = w.ArmedMS
+	}
 	res, err := s.DB.ExecContext(ctx, `
 		INSERT INTO session_wakeups
-		    (session_uuid, pid, cwd, bucket, reason, armed_ms, due_ms, expire_ms, account_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		    (session_uuid, pid, cwd, bucket, reason, armed_ms, due_ms, expire_ms, account_id, since_ms, peak_pct)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (session_uuid, bucket, account_id) WHERE outcome = '' AND bucket <> 'at'
 		DO UPDATE SET
 		    pid        = excluded.pid,
 		    cwd        = excluded.cwd,
 		    reason     = excluded.reason,
 		    due_ms     = excluded.due_ms,
+		    since_ms   = excluded.since_ms,
+		    peak_pct   = excluded.peak_pct,
+		    attempts   = 0,
+		    note       = '',
 		    expire_ms  = CASE WHEN asked_ms > 0 THEN excluded.due_ms + (expire_ms - due_ms)
 		                      ELSE excluded.expire_ms END`,
-		w.SessionUUID, w.PID, w.Cwd, w.Bucket, w.Reason, w.ArmedMS, w.DueMS, w.ExpireMS, w.AccountID)
+		w.SessionUUID, w.PID, w.Cwd, w.Bucket, w.Reason, w.ArmedMS, w.DueMS, w.ExpireMS, w.AccountID, w.SinceMS, w.PeakPct)
 	if err != nil {
 		return 0, err
 	}
@@ -218,23 +237,31 @@ func (s *Store) RequestWakeup(ctx context.Context, w SessionWakeup) (SessionWake
 	if err := s.adoptWakeup(ctx, w); err != nil {
 		return SessionWakeup{}, err
 	}
+	if w.SinceMS == 0 {
+		w.SinceMS = w.AskedMS
+	}
 	rows, err := s.queryWakeups(ctx, `
 		INSERT INTO session_wakeups
 		    (session_uuid, pid, cwd, bucket, armed_ms, due_ms, expire_ms,
-		     account_id, asked_ms, ask_note, after_event_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		     account_id, asked_ms, ask_note, since_ms, peak_pct, full_session_ms, full_week_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT `+target+`
 		DO UPDATE SET
-		    pid            = excluded.pid,
-		    cwd            = excluded.cwd,
-		    due_ms         = excluded.due_ms,
-		    expire_ms      = excluded.expire_ms,
-		    asked_ms       = excluded.asked_ms,
-		    ask_note       = CASE WHEN excluded.ask_note <> '' THEN excluded.ask_note ELSE ask_note END,
-		    after_event_id = excluded.after_event_id
+		    pid             = excluded.pid,
+		    cwd             = excluded.cwd,
+		    due_ms          = excluded.due_ms,
+		    expire_ms       = excluded.expire_ms,
+		    asked_ms        = excluded.asked_ms,
+		    ask_note        = CASE WHEN excluded.ask_note <> '' THEN excluded.ask_note ELSE ask_note END,
+		    since_ms        = excluded.since_ms,
+		    peak_pct        = excluded.peak_pct,
+		    full_session_ms = excluded.full_session_ms,
+		    full_week_ms    = excluded.full_week_ms,
+		    attempts        = 0,
+		    note            = ''
 		RETURNING `+wakeupColumns,
 		w.SessionUUID, w.PID, w.Cwd, w.Bucket, w.AskedMS, w.DueMS, w.ExpireMS,
-		w.AccountID, w.AskedMS, w.AskNote, w.AfterEventID)
+		w.AccountID, w.AskedMS, w.AskNote, w.SinceMS, w.PeakPct, w.FullSessionMS, w.FullWeekMS)
 	if err != nil {
 		return SessionWakeup{}, err
 	}
@@ -246,7 +273,7 @@ func (s *Store) RequestWakeup(ctx context.Context, w SessionWakeup) (SessionWake
 
 const wakeupColumns = `id, session_uuid, pid, cwd, bucket, reason,
 	armed_ms, due_ms, expire_ms, attempts, outcome, COALESCE(resolved_ms, 0), note,
-	account_id, asked_ms, ask_note, after_event_id`
+	account_id, asked_ms, ask_note, since_ms, peak_pct, full_session_ms, full_week_ms`
 
 // queryWakeups runs a statement that yields wakeupColumns.
 func (s *Store) queryWakeups(ctx context.Context, query string, args ...any) ([]SessionWakeup, error) {
@@ -260,7 +287,8 @@ func (s *Store) queryWakeups(ctx context.Context, query string, args ...any) ([]
 		var w SessionWakeup
 		if err := rows.Scan(&w.ID, &w.SessionUUID, &w.PID, &w.Cwd, &w.Bucket, &w.Reason,
 			&w.ArmedMS, &w.DueMS, &w.ExpireMS, &w.Attempts, &w.Outcome, &w.ResolvedMS, &w.Note,
-			&w.AccountID, &w.AskedMS, &w.AskNote, &w.AfterEventID); err != nil {
+			&w.AccountID, &w.AskedMS, &w.AskNote,
+			&w.SinceMS, &w.PeakPct, &w.FullSessionMS, &w.FullWeekMS); err != nil {
 			return nil, err
 		}
 		out = append(out, w)
@@ -304,7 +332,7 @@ func (s *Store) CancelWakeupFor(ctx context.Context, sessionUUID string, id, now
 		UPDATE session_wakeups
 		   SET outcome = ?, resolved_ms = ?, note = 'cancelled by the session'
 		 WHERE outcome = '' AND id = ? AND session_uuid = ?`,
-		WakeupExpired, nowMS, id, sessionUUID)
+		WakeupCancelled, nowMS, id, sessionUUID)
 	if err != nil {
 		return false, err
 	}
@@ -312,23 +340,15 @@ func (s *Store) CancelWakeupFor(ctx context.Context, sessionUUID string, id, now
 	return n > 0, err
 }
 
-// HoldWakeup keeps a wakeup that is due waiting, and lets it go stale only
-// expireMS.
-func (s *Store) HoldWakeup(ctx context.Context, id, expireMS int64, note string) error {
+// UpdateWakeup writes down what a pass found out about a pending wakeup: the end
+// its window has now, until when it is worth sending, and why it waits. It does
+// nothing when the wakeup is not what it was before any more.
+func (s *Store) UpdateWakeup(ctx context.Context, before, now SessionWakeup) error {
 	_, err := s.DB.ExecContext(ctx, `
 		UPDATE session_wakeups
-		   SET expire_ms = MAX(expire_ms, ?), note = ?
-		 WHERE id = ? AND outcome = ''`, expireMS, note, id)
-	return err
-}
-
-// MoveWakeup gives a wakeup another deadline, with the grace it had. It does
-// nothing when the deadline is not dueMS any more.
-func (s *Store) MoveWakeup(ctx context.Context, id, dueMS, newDueMS int64) error {
-	_, err := s.DB.ExecContext(ctx, `
-		UPDATE session_wakeups
-		   SET due_ms = ?, expire_ms = expire_ms + (? - due_ms), note = 'the reset moved'
-		 WHERE id = ? AND due_ms = ? AND outcome = ''`, newDueMS, newDueMS, id, dueMS)
+		   SET due_ms = ?, since_ms = ?, peak_pct = ?, expire_ms = ?, attempts = ?, note = ?
+		 WHERE id = ? AND due_ms = ? AND asked_ms = ? AND outcome = ''`,
+		now.DueMS, now.SinceMS, now.PeakPct, now.ExpireMS, now.Attempts, now.Note, before.ID, before.DueMS, before.AskedMS)
 	return err
 }
 
@@ -422,12 +442,12 @@ func (s *Store) CancelWakeups(ctx context.Context, sessionUUID string, nowMS int
 		res, err = s.DB.ExecContext(ctx, `
 			UPDATE session_wakeups
 			   SET outcome = ?, resolved_ms = ?, note = 'cancelled by hand'
-			 WHERE outcome = ''`, WakeupExpired, nowMS)
+			 WHERE outcome = ''`, WakeupCancelled, nowMS)
 	} else {
 		res, err = s.DB.ExecContext(ctx, `
 			UPDATE session_wakeups
 			   SET outcome = ?, resolved_ms = ?, note = 'cancelled by hand'
-			 WHERE outcome = '' AND session_uuid = ?`, WakeupExpired, nowMS, sessionUUID)
+			 WHERE outcome = '' AND session_uuid = ?`, WakeupCancelled, nowMS, sessionUUID)
 	}
 	if err != nil {
 		return 0, err

@@ -27,7 +27,6 @@ import (
 	"github.com/PeterSR/claude-code-bloodhound/internal/account"
 	"github.com/PeterSR/claude-code-bloodhound/internal/api/routes"
 	"github.com/PeterSR/claude-code-bloodhound/internal/budget"
-	"github.com/PeterSR/claude-code-bloodhound/internal/events"
 	"github.com/PeterSR/claude-code-bloodhound/internal/nowstate"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 	"github.com/PeterSR/claude-code-bloodhound/internal/whenfmt"
@@ -90,34 +89,6 @@ func (d Desk) Answer(ctx context.Context, sess ccsock.Session, text string) (rep
 	return reply, ok
 }
 
-// compute is a variable so that a test can write to the log during a reading.
-var compute = nowstate.Compute
-
-// meter reads the limits of an account together with the newest event they
-// include. A poll that is being written down meanwhile either is in both or in
-// neither, so its window.reset is never mistaken for a later one.
-func (d Desk) meter(ctx context.Context, acct int64, now time.Time) (*routes.NowResponse, int64, error) {
-	last, err := events.MaxID(ctx, d.Store.DB)
-	for range 5 {
-		if err != nil {
-			return nil, 0, err
-		}
-		pool, perr := compute(ctx, d.Store, acct, now)
-		if perr != nil {
-			return nil, 0, perr
-		}
-		var after int64
-		if after, err = events.MaxID(ctx, d.Store.DB); err == nil && after == last {
-			return pool, last, nil
-		}
-		last = after
-	}
-	if err == nil {
-		err = errors.New("the log is being written to")
-	}
-	return nil, 0, err
-}
-
 // window picks one limit window out of a reading, and when it resets. The time
 // is zero when that is not known. A refusal on record names it more exactly than
 // the panel does, and can be newer.
@@ -158,10 +129,25 @@ func (d Desk) wake(ctx context.Context, sess ccsock.Session, req Request, now ti
 		AskNote:     req.Note,
 	}
 	acct, metered, err := account.Spending(ctx, d.Store, sess.SessionID, sess.Account.ConfigDir)
-	var blocks []store.Block
+	windows := map[string]store.Window{}
+	full := "" // what is full already, which a session that asks can work in spite of
 	if err == nil && metered {
-		if blocks, err = d.Store.Blocks(ctx, acct.ID, sess.SessionID, now.UnixMilli()); err != nil {
-			return "", false, err
+		for _, bucket := range []string{budget.BucketSession, budget.BucketWeek} {
+			win, err := d.Store.WindowNow(ctx, acct.ID, bucket, now.UnixMilli())
+			if err != nil {
+				return "", false, err
+			}
+			windows[bucket] = win
+			if bucket == req.Bucket || !win.Full || !win.Running(now.UnixMilli()) {
+				continue
+			}
+			if bucket == budget.BucketWeek {
+				w.FullWeekMS = win.EndMS
+			} else {
+				w.FullSessionMS = win.EndMS
+			}
+			full += fmt.Sprintf("\nThe %s window is full until %s. This wakeup does not wait for that.",
+				budget.BucketLabel(bucket), whenfmt.Clock(time.UnixMilli(win.EndMS).In(now.Location()), now))
 		}
 	}
 	due, what, use := req.At, "", ""
@@ -177,35 +163,15 @@ func (d Desk) wake(ctx context.Context, sess ccsock.Session, req Request, now ti
 		case err != nil:
 			return "", false, err
 		}
-		pool, last, err := d.meter(ctx, acct.ID, now)
-		if err != nil {
-			return "", false, err
+		win := windows[req.Bucket]
+		if !win.Running(now.UnixMilli()) {
+			why, err := d.noEnd(ctx, acct, req.Bucket, win, now)
+			return fmt.Sprintf("Not noted: %s %s", why, insteadAt), false, err
 		}
-		win, at := window(pool, req.Bucket, now)
-		// A refusal of this very window can be newer than the reading, and then
-		// it knows better when the window ends.
-		for _, b := range blocks {
-			if until := time.UnixMilli(b.UntilMS).In(now.Location()); b.Bucket == req.Bucket && until.After(at) {
-				at = until
-			}
-		}
-		switch {
-		case unread(pool) && at.IsZero():
-			return fmt.Sprintf("Not noted: there is no usage reading of %s yet, so it is not known when the %s window resets. Send it again in a few minutes. %s",
-				acct.DisplayName(), label, insteadAt), false, nil
-		case win == nil && at.IsZero():
-			return fmt.Sprintf("Not noted: the latest usage reading of %s shows no %s limit. %s", acct.DisplayName(), label, insteadAt), false, nil
-		case at.IsZero():
-			return fmt.Sprintf("Not noted: the %s window of %s is at %d%%, and it is not known when it resets. It may not have started. Send it again in a few minutes. %s",
-				label, acct.DisplayName(), win.Pct, insteadAt), false, nil
-		case !at.After(now):
-			return fmt.Sprintf("Not noted: the %s window of %s has reopened already, %s ago, so there is nothing to wait for. The window after it can be waited for once there is a new reading, in a few minutes. %s",
-				label, acct.DisplayName(), whenfmt.Dur(now.Sub(at).Milliseconds()), insteadAt), false, nil
-		}
-		w.AfterEventID = last
-		due = at
+		w.SinceMS, w.PeakPct = win.SeenMS, win.SurePct()
+		due = time.UnixMilli(win.EndMS).In(now.Location())
 		what = fmt.Sprintf("when the %s window of %s reopens, ", label, acct.DisplayName())
-		if win != nil {
+		if win.Pct >= 0 {
 			use = fmt.Sprintf(" The window is at %d%% now.", win.Pct)
 		}
 	}
@@ -230,13 +196,7 @@ func (d Desk) wake(ctx context.Context, sess ccsock.Session, req Request, now ti
 	if noted.Promised() {
 		reply += " It had promised that already after its warning, and it is still one wakeup."
 	}
-	named := map[string]bool{noted.Bucket: true} // what it waits for
-	for _, b := range blocks {
-		if !named[b.Bucket] {
-			named[b.Bucket] = true
-			reply += "\n" + blockLine(b, now)
-		}
-	}
+	reply += full
 	if noted.AskNote != "" {
 		reply += fmt.Sprintf("\nWith the note: \"%s\"", noted.AskNote)
 	}
@@ -246,19 +206,24 @@ func (d Desk) wake(ctx context.Context, sess ccsock.Session, req Request, now ti
 	return reply + fmt.Sprintf("\nThis session can stop until then. To undo it: \"cancel %d\".", noted.ID), true, nil
 }
 
-// blockLine tells a session that asks although its account is refused requests,
-// or should be, that its wakeup goes by the time and not by that.
-func blockLine(b store.Block, now time.Time) string {
-	until := whenfmt.Clock(time.UnixMilli(b.UntilMS).In(now.Location()), now)
-	what := fmt.Sprintf("The %s window is at 100%%, until %s.", budget.BucketLabel(b.Bucket), until)
-	if !b.Meter {
-		who := "The " + budget.BucketLabel(b.Bucket) + " window refused a request"
-		if b.Bucket == "" {
-			who = "A request was refused"
-		}
-		what = fmt.Sprintf("%s %s ago, until %s.", who, whenfmt.Dur(now.UnixMilli()-b.AtMS), until)
+// noEnd says why there is no end of a window to wait for.
+func (d Desk) noEnd(ctx context.Context, acct store.Account, bucket string, win store.Window, now time.Time) (string, error) {
+	label, name := budget.BucketLabel(bucket), acct.DisplayName()
+	if win.EndMS > 0 {
+		return fmt.Sprintf("the %s window of %s has reopened already, %s ago, so there is nothing to wait for. The window after it can be waited for once there is a new reading, in a few minutes.",
+			label, name, whenfmt.Dur(now.UnixMilli()-win.EndMS)), nil
 	}
-	return what + " This wakeup does not wait for that."
+	pool, err := nowstate.Compute(ctx, d.Store, acct.ID, now)
+	if err != nil {
+		return "", err
+	}
+	if unread(pool) {
+		return fmt.Sprintf("there is no usage reading of %s yet, so it is not known when the %s window resets. Send it again in a few minutes.", name, label), nil
+	}
+	if read, _ := window(pool, bucket, now); read != nil {
+		return fmt.Sprintf("the %s window of %s is at %d%%, and it is not known when it resets. It may not have started. Send it again in a few minutes.", label, name, read.Pct), nil
+	}
+	return fmt.Sprintf("the latest usage reading of %s shows no %s limit.", name, label), nil
 }
 
 // describe is one waiting wakeup in a line.
@@ -275,6 +240,9 @@ func describe(w store.SessionWakeup, names map[int64]string, now time.Time) stri
 		due = fmt.Sprintf("due since %s, not delivered yet", whenfmt.Clock(w.Due(), now))
 	}
 	line := fmt.Sprintf("#%d %s: %s", w.ID, what, due)
+	if w.Note != "" {
+		line += ", " + w.Note
+	}
 	if !w.Asked() {
 		line += ", promised by bloodhound"
 	}
@@ -344,7 +312,7 @@ func (d Desk) left(ctx context.Context, sess ccsock.Session, now time.Time) (str
 	case !metered:
 		return "This session does not run on a Claude subscription, so there are no limits to read.", false, nil
 	}
-	pool, _, err := d.meter(ctx, acct.ID, now)
+	pool, err := nowstate.Compute(ctx, d.Store, acct.ID, now)
 	if err != nil {
 		return "", false, err
 	}

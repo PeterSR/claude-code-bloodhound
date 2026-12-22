@@ -102,7 +102,7 @@ func RenderPreview(cfg projectconfig.Config, cwd string, now time.Time) Preview 
 			Reason:      "Budget: the 5h meter reads 16% and this directory stops at 20%.",
 			ArmedMS:     now.Add(-2 * time.Hour).UnixMilli(),
 			DueMS:       now.UnixMilli(),
-		}, sess, true, now, cfg)
+		}, sess, hasReopened, now, cfg)
 	}
 	return out
 }
