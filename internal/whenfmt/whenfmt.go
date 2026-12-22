@@ -15,6 +15,7 @@ package whenfmt
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -96,6 +97,22 @@ func Phrase(at, now time.Time) string {
 	return "in " + text
 }
 
+// Clock renders a moment as a reader finds it on the clock and the calendar:
+// "today 15:30 CET", "tomorrow 09:00 CET", "fri 26 Dec 09:00 CET". It is for a
+// confirmation, where a countdown alone would hide a wrong day or time zone.
+// As in Deadline, now supplies the zone.
+func Clock(at, now time.Time) string {
+	local := at.In(now.Location())
+	day := strings.ToLower(local.Format("Mon")) + local.Format(" 2 Jan")
+	switch daysBetween(now, local) {
+	case 0:
+		day = "today"
+	case 1:
+		day = "tomorrow"
+	}
+	return day + local.Format(" 15:04 MST")
+}
+
 // deadline reports the rendering and whether it names a moment rather than
 // counting down to one.
 func deadline(at, now time.Time) (text string, absolute bool) {
@@ -151,7 +168,7 @@ func nearestMidnight(t time.Time) (time.Time, bool) {
 func daysBetween(from, to time.Time) int {
 	f := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, from.Location())
 	t := time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, from.Location())
-	return int(t.Sub(f).Hours()/24 + 0.5)
+	return int(math.Round(t.Sub(f).Hours() / 24))
 }
 
 // Dur renders a millisecond duration coarse-to-fine ("33m", "3h12m",

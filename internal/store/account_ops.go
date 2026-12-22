@@ -291,7 +291,7 @@ func mergeAccountTx(ctx context.Context, tx *sql.Tx, from, to int64) error {
 			return err
 		}
 	}
-	for _, t := range append(accountScopedTables, "account_logins") {
+	for _, t := range append(accountScopedTables, "account_logins", "session_wakeups") {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE `+t+` SET account_id = ? WHERE account_id = ?`, to, from,
 		); err != nil {

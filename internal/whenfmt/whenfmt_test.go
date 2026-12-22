@@ -154,3 +154,18 @@ func TestPhrase(t *testing.T) {
 		})
 	}
 }
+
+func TestClock(t *testing.T) {
+	zone := time.FixedZone("CET", 3600)
+	now := time.Date(2026, 12, 30, 22, 0, 0, 0, zone)
+	for want, at := range map[string]time.Time{
+		"today 23:30 CET":      now.Add(90 * time.Minute),
+		"tomorrow 00:30 CET":   time.Date(2026, 12, 30, 23, 30, 0, 0, time.UTC),
+		"fri 1 Jan 09:00 CET":  time.Date(2027, 1, 1, 9, 0, 0, 0, zone),
+		"tue 29 Dec 09:00 CET": time.Date(2026, 12, 29, 9, 0, 0, 0, zone),
+	} {
+		if got := Clock(at, now); got != want {
+			t.Errorf("Clock(%s) = %q, want %q", at, got, want)
+		}
+	}
+}

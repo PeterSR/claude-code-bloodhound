@@ -3,8 +3,26 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 )
+
+// BucketTime is the bucket of a wakeup that waits for a moment on the clock
+// rather than for a limit window.
+const BucketTime = "at"
+
+// MaxTimedWakeups bounds how many moments one session can wait for at a time.
+// Windows need no bound: there is one wakeup for each.
+const MaxTimedWakeups = 10
+
+// RequestGrace is how long after its moment a wakeup the session asked for is
+// still worth delivering. It is longer than a promise's, because the session is
+// waiting for it: a laptop that was closed for the night still delivers it.
+const RequestGrace = 24 * time.Hour
+
+// ErrTooManyWakeups is returned when a session waits for MaxTimedWakeups
+// moments already.
+var ErrTooManyWakeups = errors.New("too many wakeups are waiting for this session")
 
 // Outcomes a promise can end in. The empty string is the fourth state and the
 // only one that is not an ending: still pending.
@@ -38,7 +56,23 @@ type SessionWakeup struct {
 	Outcome    string
 	ResolvedMS int64
 	Note       string
+
+	// AccountID is whose window it is, 0 when that was not recorded.
+	AccountID int64
+	// AskedMS is when the session asked for this itself, 0 when it did not.
+	AskedMS int64
+	// AskNote is what the session wants to read then, in its own words.
+	AskNote string
+	// AfterEventID is the newest event when the request was noted.
+	AfterEventID int64
 }
+
+// Asked reports whether the session asked for this wakeup itself.
+func (w SessionWakeup) Asked() bool { return w.AskedMS > 0 }
+
+// Promised reports whether bloodhound promised this wakeup under pressure,
+// which it can have done for one the session asked for as well.
+func (w SessionWakeup) Promised() bool { return !w.Asked() || w.Reason != "" }
 
 // Armed returns the moment the promise was made.
 func (w SessionWakeup) Armed() time.Time { return time.UnixMilli(w.ArmedMS) }
@@ -55,24 +89,103 @@ func (w SessionWakeup) Due() time.Time { return time.UnixMilli(w.DueMS) }
 // reset moved (a poll landing between two warnings can revise it) should wake
 // the session at the moment it actually reopens, not the moment the first
 // warning guessed.
+//
+// A request of the session for the same window is that same wakeup too: it takes
+// the reason and the fresher deadline, and keeps its note and its longer grace.
+// Unless the promise is about another account's window, which can happen just
+// after a session was moved. What the session asked for then stays as it is.
 func (s *Store) ArmWakeup(ctx context.Context, w SessionWakeup) (int64, error) {
 	res, err := s.DB.ExecContext(ctx, `
 		INSERT INTO session_wakeups
-		    (session_uuid, pid, cwd, bucket, reason, armed_ms, due_ms, expire_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (session_uuid, bucket) WHERE outcome = ''
+		    (session_uuid, pid, cwd, bucket, reason, armed_ms, due_ms, expire_ms, account_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (session_uuid, bucket) WHERE outcome = '' AND bucket <> 'at'
 		DO UPDATE SET
-		    pid       = excluded.pid,
-		    cwd       = excluded.cwd,
-		    reason    = excluded.reason,
-		    due_ms    = excluded.due_ms,
-		    expire_ms = excluded.expire_ms`,
-		w.SessionUUID, w.PID, w.Cwd, w.Bucket, w.Reason, w.ArmedMS, w.DueMS, w.ExpireMS)
+		    pid        = excluded.pid,
+		    cwd        = excluded.cwd,
+		    reason     = excluded.reason,
+		    due_ms     = excluded.due_ms,
+		    expire_ms  = CASE WHEN asked_ms > 0 THEN excluded.due_ms + (expire_ms - due_ms)
+		                      ELSE excluded.expire_ms END,
+		    account_id = excluded.account_id
+		WHERE asked_ms = 0 OR account_id = excluded.account_id`,
+		w.SessionUUID, w.PID, w.Cwd, w.Bucket, w.Reason, w.ArmedMS, w.DueMS, w.ExpireMS, w.AccountID)
 	if err != nil {
 		return 0, err
 	}
 	id, _ := res.LastInsertId()
 	return id, nil
+}
+
+// RequestWakeup records that a session asked to be woken, and returns the
+// wakeup as it now stands. Asking again for the same window, or the same
+// moment, refreshes the one that is waiting. Its note stays when the new
+// request has none.
+func (s *Store) RequestWakeup(ctx context.Context, w SessionWakeup) (SessionWakeup, error) {
+	target := `(session_uuid, bucket) WHERE outcome = '' AND bucket <> 'at'`
+	if w.Bucket == BucketTime {
+		target = `(session_uuid, due_ms) WHERE outcome = '' AND bucket = 'at'`
+		var others int
+		if err := s.DB.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM session_wakeups
+			 WHERE outcome = '' AND bucket = 'at' AND session_uuid = ? AND due_ms <> ?`,
+			w.SessionUUID, w.DueMS).Scan(&others); err != nil {
+			return SessionWakeup{}, err
+		}
+		if others >= MaxTimedWakeups {
+			return SessionWakeup{}, ErrTooManyWakeups
+		}
+	}
+	rows, err := s.queryWakeups(ctx, `
+		INSERT INTO session_wakeups
+		    (session_uuid, pid, cwd, bucket, armed_ms, due_ms, expire_ms,
+		     account_id, asked_ms, ask_note, after_event_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT `+target+`
+		DO UPDATE SET
+		    pid            = excluded.pid,
+		    cwd            = excluded.cwd,
+		    reason         = CASE WHEN account_id IN (0, excluded.account_id) THEN reason ELSE '' END,
+		    due_ms         = excluded.due_ms,
+		    expire_ms      = excluded.expire_ms,
+		    account_id     = excluded.account_id,
+		    asked_ms       = excluded.asked_ms,
+		    ask_note       = CASE WHEN excluded.ask_note <> '' THEN excluded.ask_note ELSE ask_note END,
+		    after_event_id = excluded.after_event_id
+		RETURNING `+wakeupColumns,
+		w.SessionUUID, w.PID, w.Cwd, w.Bucket, w.AskedMS, w.DueMS, w.ExpireMS,
+		w.AccountID, w.AskedMS, w.AskNote, w.AfterEventID)
+	if err != nil {
+		return SessionWakeup{}, err
+	}
+	if len(rows) != 1 {
+		return SessionWakeup{}, sql.ErrNoRows
+	}
+	return rows[0], nil
+}
+
+const wakeupColumns = `id, session_uuid, pid, cwd, bucket, reason,
+	armed_ms, due_ms, expire_ms, attempts, outcome, COALESCE(resolved_ms, 0), note,
+	account_id, asked_ms, ask_note, after_event_id`
+
+// queryWakeups runs a statement that yields wakeupColumns.
+func (s *Store) queryWakeups(ctx context.Context, query string, args ...any) ([]SessionWakeup, error) {
+	rows, err := s.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionWakeup
+	for rows.Next() {
+		var w SessionWakeup
+		if err := rows.Scan(&w.ID, &w.SessionUUID, &w.PID, &w.Cwd, &w.Bucket, &w.Reason,
+			&w.ArmedMS, &w.DueMS, &w.ExpireMS, &w.Attempts, &w.Outcome, &w.ResolvedMS, &w.Note,
+			&w.AccountID, &w.AskedMS, &w.AskNote, &w.AfterEventID); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
 }
 
 // PendingWakeups returns every promise not yet resolved, oldest deadline
@@ -84,27 +197,14 @@ func (s *Store) ArmWakeup(ctx context.Context, w SessionWakeup) (int64, error) {
 // second is still shut. The set is bounded by how many sessions are running,
 // so reading all of it costs nothing.
 func (s *Store) PendingWakeups(ctx context.Context) ([]SessionWakeup, error) {
-	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, session_uuid, pid, cwd, bucket, reason,
-		       armed_ms, due_ms, expire_ms, attempts, note
-		  FROM session_wakeups
-		 WHERE outcome = ''
-		 ORDER BY due_ms ASC, id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	return s.queryWakeups(ctx, `SELECT `+wakeupColumns+` FROM session_wakeups
+		 WHERE outcome = '' ORDER BY due_ms ASC, id ASC`)
+}
 
-	var out []SessionWakeup
-	for rows.Next() {
-		var w SessionWakeup
-		if err := rows.Scan(&w.ID, &w.SessionUUID, &w.PID, &w.Cwd, &w.Bucket, &w.Reason,
-			&w.ArmedMS, &w.DueMS, &w.ExpireMS, &w.Attempts, &w.Note); err != nil {
-			return nil, err
-		}
-		out = append(out, w)
-	}
-	return out, rows.Err()
+// PendingWakeupsFor is PendingWakeups for one session.
+func (s *Store) PendingWakeupsFor(ctx context.Context, sessionUUID string) ([]SessionWakeup, error) {
+	return s.queryWakeups(ctx, `SELECT `+wakeupColumns+` FROM session_wakeups
+		 WHERE outcome = '' AND session_uuid = ? ORDER BY due_ms ASC, id ASC`, sessionUUID)
 }
 
 // RecentWakeups returns promises in reverse order of when they were made,
@@ -113,29 +213,33 @@ func (s *Store) RecentWakeups(ctx context.Context, limit int) ([]SessionWakeup, 
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, session_uuid, pid, cwd, bucket, reason,
-		       armed_ms, due_ms, expire_ms, attempts, outcome,
-		       COALESCE(resolved_ms, 0), note
-		  FROM session_wakeups
-		 ORDER BY armed_ms DESC, id DESC
-		 LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	return s.queryWakeups(ctx, `SELECT `+wakeupColumns+` FROM session_wakeups
+		 ORDER BY armed_ms DESC, id DESC LIMIT ?`, limit)
+}
 
-	var out []SessionWakeup
-	for rows.Next() {
-		var w SessionWakeup
-		if err := rows.Scan(&w.ID, &w.SessionUUID, &w.PID, &w.Cwd, &w.Bucket, &w.Reason,
-			&w.ArmedMS, &w.DueMS, &w.ExpireMS, &w.Attempts, &w.Outcome,
-			&w.ResolvedMS, &w.Note); err != nil {
-			return nil, err
-		}
-		out = append(out, w)
+// CancelWakeupFor drops one pending wakeup of a session, and reports whether
+// there was one. The id of another session's wakeup does nothing.
+func (s *Store) CancelWakeupFor(ctx context.Context, sessionUUID string, id, nowMS int64) (bool, error) {
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE session_wakeups
+		   SET outcome = ?, resolved_ms = ?, note = 'cancelled by the session'
+		 WHERE outcome = '' AND id = ? AND session_uuid = ?`,
+		WakeupExpired, nowMS, id, sessionUUID)
+	if err != nil {
+		return false, err
 	}
-	return out, rows.Err()
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// HoldWakeup keeps a wakeup that is due waiting until untilMS, with the grace
+// it had counted from there, so that it does not go stale in the meantime.
+func (s *Store) HoldWakeup(ctx context.Context, id, untilMS int64, note string) error {
+	_, err := s.DB.ExecContext(ctx, `
+		UPDATE session_wakeups
+		   SET expire_ms = MAX(expire_ms, ? + ?), note = ?
+		 WHERE id = ? AND outcome = ''`, untilMS, RequestGrace.Milliseconds(), note, id)
+	return err
 }
 
 // ResolveWakeup ends a promise one way or another.

@@ -38,7 +38,8 @@
 // A promised wakeup. When a project asks bloodhound to carry the wakeup rather
 // than suggest one, the cold resume on the far side is not an accident, it is
 // the thing being paid for. Refusing it because it is expensive would mean the
-// one delivery a user explicitly asked for is the one that never arrives.
+// one delivery a user explicitly asked for is the one that never arrives. The
+// same goes for a wakeup a session asked for itself, see requests.go.
 package announce
 
 import (
@@ -510,7 +511,7 @@ func deliver(ctx context.Context, s *store.Store, now time.Time, evs []events.Ev
 		// window has reopened" is the kind of message that gets a tool
 		// uninstalled.
 		if msg.Arm != nil {
-			if err := arm(ctx, s, sess, now, *msg.Arm); err != nil {
+			if err := arm(ctx, s, sess, acct, now, *msg.Arm); err != nil {
 				st.Errors = append(st.Errors, fmt.Sprintf("%s: arm wakeup: %v", sess.SessionID, err))
 				continue
 			}
@@ -708,7 +709,7 @@ func wakeupLine(cfg projectconfig.Config, sess ccsock.Session, now time.Time, at
 }
 
 // arm records the promise.
-func arm(ctx context.Context, s *store.Store, sess ccsock.Session, now time.Time, plan armPlan) error {
+func arm(ctx context.Context, s *store.Store, sess ccsock.Session, acct int64, now time.Time, plan armPlan) error {
 	_, err := s.ArmWakeup(ctx, store.SessionWakeup{
 		SessionUUID: sess.SessionID,
 		PID:         sess.PID,
@@ -718,6 +719,7 @@ func arm(ctx context.Context, s *store.Store, sess ccsock.Session, now time.Time
 		ArmedMS:     now.UnixMilli(),
 		DueMS:       plan.At.UnixMilli(),
 		ExpireMS:    plan.At.Add(resumeGrace).UnixMilli(),
+		AccountID:   acct,
 	})
 	return err
 }
@@ -745,10 +747,11 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 	// The latest deadline still ahead of us, per session. A session warned
 	// about both windows must not be woken by the 5h reopening while the week
 	// is still shut: that hands it back the wall it stopped at, at the cost of
-	// the whole prefix. The later promise carries it instead.
+	// the whole prefix. The later promise carries it instead. A wakeup the
+	// session merely asked for says nothing about its window being shut.
 	stillShut := map[string]int64{}
 	for _, w := range pending {
-		if w.DueMS > nowMS && !early[w.ID] && w.DueMS > stillShut[w.SessionUUID] {
+		if w.Promised() && w.DueMS > nowMS && !early[w.ID] && w.DueMS > stillShut[w.SessionUUID] {
 			stillShut[w.SessionUUID] = w.DueMS
 		}
 	}
@@ -770,7 +773,7 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 	// which is the same cold prefix paid twice over.
 	speaks := map[string]int64{}
 	for _, w := range due {
-		if nowMS > w.ExpireMS {
+		if nowMS > w.ExpireMS || !w.Promised() {
 			continue // a stale promise never speaks, so it never wins the slot
 		}
 		if cur, ok := speaks[w.SessionUUID]; !ok || w.DueMS > cur {
@@ -782,85 +785,125 @@ func deliverResumes(ctx context.Context, s *store.Store, now time.Time, opt Opti
 	if err != nil {
 		return fmt.Errorf("read session registry: %w", err)
 	}
-	byUUID := make(map[string]ccsock.Session, len(sessions))
+	// One conversation can have several entries: one left by a process that was
+	// killed, beside the one it was resumed under.
+	byUUID := make(map[string][]ccsock.Session, len(sessions))
 	for _, sess := range sessions {
-		byUUID[sess.SessionID] = sess
+		byUUID[sess.SessionID] = append(byUUID[sess.SessionID], sess)
 	}
 
 	sender := opt.Sender
 	if sender == nil {
 		sender = notify.New()
 	}
-
-	for _, w := range due {
-		resolve := func(outcome, note string) {
-			if opt.DryRun {
-				return
-			}
-			if err := s.ResolveWakeup(ctx, w.ID, outcome, nowMS, note); err != nil {
-				st.Errors = append(st.Errors, fmt.Sprintf("wakeup %d: %v", w.ID, err))
-			}
+	resolve := func(w store.SessionWakeup, outcome, note string) {
+		if opt.DryRun {
+			return
 		}
+		if err := s.ResolveWakeup(ctx, w.ID, outcome, nowMS, note); err != nil {
+			st.Errors = append(st.Errors, fmt.Sprintf("wakeup %d: %v", w.ID, err))
+		}
+	}
 
+	// What is ready to be said, per session in the order it came due. All of it
+	// goes out as one message: a session that asked for two moments and slept
+	// through both is still woken once.
+	ready := map[string][]store.SessionWakeup{}
+	var order []string
+	for _, w := range due {
 		if nowMS > w.ExpireMS {
-			resolve(store.WakeupExpired, "nobody reachable before the reason went stale")
+			resolve(w, store.WakeupExpired, "nobody reachable before the reason went stale")
 			st.Skipped["wakeup went stale"]++
 			continue
 		}
-		if until, ok := stillShut[w.SessionUUID]; ok && until > w.DueMS {
-			resolve(store.WakeupSuperseded, "another window this session was warned about is still shut")
-			st.Skipped["wakeup superseded by a later window"]++
-			continue
-		}
-		if speaks[w.SessionUUID] != w.DueMS {
-			resolve(store.WakeupSuperseded, "a later window reopened in the same pass and carries this")
-			st.Skipped["wakeup superseded by a later window"]++
-			continue
-		}
-
-		sess, ok := byUUID[w.SessionUUID]
-		if !ok {
-			// The session is gone from the registry, which usually means it
-			// was closed. Kept pending rather than retired: a registry read
-			// during a restart can miss a session that is about to be back,
-			// and expire_ms is what eventually ends the waiting.
-			if !opt.DryRun {
-				_ = s.TouchWakeup(ctx, w.ID, "session not in the registry")
+		// What the session asked for is delivered as it was asked. Only a
+		// promise of bloodhound's own gives way to another window.
+		if !w.Asked() {
+			if until, ok := stillShut[w.SessionUUID]; ok && until > w.DueMS {
+				resolve(w, store.WakeupSuperseded, "another window this session was warned about is still shut")
+				st.Skipped["wakeup superseded by a later window"]++
+				continue
 			}
-			st.Skipped["wakeup target is gone"]++
-			continue
+			if speaks[w.SessionUUID] != w.DueMS {
+				resolve(w, store.WakeupSuperseded, "a later window reopened in the same pass and carries this")
+				st.Skipped["wakeup superseded by a later window"]++
+				continue
+			}
+		}
+		if _, ok := ready[w.SessionUUID]; !ok {
+			order = append(order, w.SessionUUID)
+		}
+		ready[w.SessionUUID] = append(ready[w.SessionUUID], w)
+	}
+
+	names := accountNames(ctx, s)
+	for _, uuid := range order {
+		group := ready[uuid]
+		touch := func(why string) {
+			for _, w := range group {
+				if !opt.DryRun {
+					_ = s.TouchWakeup(ctx, w.ID, why)
+				}
+			}
+			st.Skipped[why]++
 		}
 
 		// Everything the gate normally refuses is deliberately allowed here.
 		// What remains is the one question left: is anything listening.
-		g := notify.Gate{Now: now, AllowAtRest: true, AllowCold: true}
+		g := notify.Gate{Now: now}
 		if opt.Gate != nil {
 			g = *opt.Gate
-			g.AllowAtRest, g.AllowCold = true, true
 		}
-		if d := g.Admit(sess); !d.Admit {
-			if !opt.DryRun {
-				_ = s.TouchWakeup(ctx, w.ID, d.Skip)
+		g.AllowAtRest, g.AllowCold = true, true
+		var sess ccsock.Session
+		admitted, skip := false, ""
+		for _, c := range byUUID[uuid] {
+			d := g.Admit(c)
+			if d.Admit {
+				sess, admitted = c, true
+				break
 			}
-			st.Skipped[d.Skip]++
+			skip = d.Skip
+		}
+		if !admitted {
+			if skip == "" {
+				// The session is gone from the registry, which usually means it
+				// was closed. Kept pending rather than retired: a registry read
+				// during a restart can miss a session that is about to be back,
+				// and expire_ms is what eventually ends the waiting.
+				skip = "wakeup target is gone"
+			}
+			touch(skip)
 			continue
 		}
 
-		text := resumeText(w, sess, now, configFor(w.Cwd))
+		group = releaseHeld(ctx, s, sess, group, now, opt, st)
+		if len(group) == 0 {
+			continue
+		}
+		var parts []string
+		for _, w := range group {
+			if w.Asked() {
+				parts = append(parts, askedText(w, names[w.AccountID], now))
+			} else {
+				parts = append(parts, resumeText(w, sess, now, configFor(w.Cwd)))
+			}
+		}
 		if opt.DryRun {
 			st.Resumed++
 			continue
 		}
-		if _, err := sender.Send(ctx, notify.Target{SessionID: sess.SessionID}, text); err != nil {
+		if _, err := sender.Send(ctx, notify.Target{SessionID: sess.SessionID}, strings.Join(parts, "\n\n")); err != nil {
 			if notify.Undeliverable(err) {
-				_ = s.TouchWakeup(ctx, w.ID, notify.SkipUnreachable)
-				st.Skipped[notify.SkipUnreachable]++
+				touch(notify.SkipUnreachable)
 				continue
 			}
-			st.Errors = append(st.Errors, fmt.Sprintf("wakeup %d: %v", w.ID, err))
+			st.Errors = append(st.Errors, fmt.Sprintf("wakeup %d: %v", group[0].ID, err))
 			continue
 		}
-		resolve(store.WakeupDelivered, "")
+		for _, w := range group {
+			resolve(w, store.WakeupDelivered, "")
+		}
 		st.Resumed++
 	}
 	return nil
@@ -886,21 +929,33 @@ func earlyResets(ctx context.Context, s *store.Store, pending []store.SessionWak
 		return nil
 	}
 	evs, err := events.Query(ctx, s.DB, events.Filter{
-		Kinds:   []string{"window.reset"},
-		SinceMS: oldest,
-		Limit:   50,
+		Kinds: []string{"window.reset"},
+		// An event carries the time of its reading, which can be a little
+		// before a request that did not know of it yet.
+		SinceMS: oldest - (10 * time.Minute).Milliseconds(),
+		// A wakeup can wait for the week while several accounts reset their
+		// five hours, and the newest of those events are the ones that matter.
+		Limit: 1000,
 	})
 	if err != nil || len(evs) == 0 {
 		return nil
 	}
 	out := map[int64]bool{}
 	for _, w := range pending {
-		acct, err := s.AccountForSession(ctx, w.SessionUUID)
-		if err != nil {
-			continue
+		acct := w.AccountID
+		if acct == 0 {
+			if acct, err = s.AccountForSession(ctx, w.SessionUUID); err != nil {
+				continue
+			}
 		}
 		for _, e := range forAccount(evs, acct) {
-			if e.Scope.Bucket == w.Bucket {
+			// A reset from before this wakeup was noted is not the one it
+			// waits for, even when an older wakeup made us read that far back.
+			after := e.TSUnixMS >= w.ArmedMS
+			if w.AfterEventID > 0 {
+				after = e.ID > w.AfterEventID
+			}
+			if after && e.Scope.Bucket == w.Bucket {
 				out[w.ID] = true
 			}
 		}
