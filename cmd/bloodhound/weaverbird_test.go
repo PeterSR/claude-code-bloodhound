@@ -733,6 +733,14 @@ func TestStatusCommand_OutputUnchanged(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
 
+	// Create the database first: status gives itself two seconds, and on a busy
+	// machine all the migrations can take longer.
+	s, err := store.Open(context.Background())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	s.Close()
+
 	var buf bytes.Buffer
 	cmd := &cobra.Command{}
 	cmd.SetOut(&buf)

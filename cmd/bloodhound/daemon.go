@@ -530,7 +530,7 @@ func runAnnounceOnce(ctx context.Context, s *store.Store, w io.Writer) {
 	// A kept promise is the one delivery nobody was awake for, so it says so
 	// even on a tick where nothing else happened.
 	if ast.Resumed > 0 {
-		fmt.Fprintf(w, "[daemon] announce: woke %d session(s) whose window reopened\n", ast.Resumed)
+		fmt.Fprintf(w, "[daemon] announce: woke %d session(s)\n", ast.Resumed)
 	}
 	// Skips are only worth a line when there was something to say, otherwise
 	// every quiet tick would report the whole machine sitting at its prompt.
