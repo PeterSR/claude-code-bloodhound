@@ -69,6 +69,8 @@ type simRow struct {
 	fullAsked map[string]int
 	allowed   int64 // for how many passes it could have gone out
 	first     int64 // since when, -1 for not
+	could     int64 // for how many minutes in all
+	over      int64 // for how many minutes of passes that was more than its grace
 }
 
 type simStats struct {
@@ -347,12 +349,12 @@ func (a *simAccount) open(w *simRow, t int64) bool {
 
 func (m *simulation) note(row *simRow, t int64) {
 	m.nextID++
-	row.ID, row.askedAt, row.first = m.nextID, t, -1
+	row.ID, row.askedAt, row.first, row.could, row.over = m.nextID, t, -1, 0, 0
 	for i, o := range m.rows {
 		if o.SessionUUID == row.SessionUUID && o.Bucket == row.Bucket && (o.Bucket != store.BucketTime || o.DueMS == row.DueMS) {
 			if o.Asked() && !row.Asked() {
 				row.AskedMS, row.FullSessionMS, row.FullWeekMS, row.fullAsked = o.AskedMS, o.FullSessionMS, o.FullWeekMS, o.fullAsked
-				row.ExpireMS = row.DueMS + row.Grace().Milliseconds()
+				row.FreeMS, row.ExpireMS = row.DueMS, row.DueMS+row.Grace().Milliseconds()
 			}
 			if row.Reason == "" {
 				row.Reason = o.Reason
@@ -390,7 +392,7 @@ func (m *simulation) ask(session string, acct int, t int64) {
 			}
 		}
 	}
-	row.ExpireMS = row.DueMS + row.Grace().Milliseconds()
+	row.FreeMS, row.ExpireMS = row.DueMS, row.DueMS+row.Grace().Milliseconds()
 	m.stats.asked++
 	m.note(row, t)
 }
@@ -406,7 +408,7 @@ func (m *simulation) promise(session string, acct int, t int64) {
 		row.SessionUUID, row.Bucket, row.AccountID, row.ArmedMS, row.Reason = session, bucket, int64(acct+1), clock(t), "why"
 		row.DueMS, row.SinceMS, row.PeakPct = win.EndMS, win.SeenMS, win.Pct
 		row.misled = row.window >= 0 && float64(win.Pct)-a.windows[bucket][row.window].raw(t) > 15
-		row.ExpireMS = row.DueMS + row.Grace().Milliseconds()
+		row.FreeMS, row.ExpireMS = row.DueMS, row.DueMS+row.Grace().Milliseconds()
 		m.stats.promised++
 		m.note(row, t)
 	}
@@ -442,8 +444,9 @@ func (m *simulation) pass(t int64, low map[string]bool, away func(string) bool) 
 			continue
 		case st.stale:
 			m.stats.expired++
-			if w.first < 0 || (t-w.first)*minute < w.Grace().Milliseconds()-10*minute {
-				m.failf(t, w, "expired, but it could go out only since %d", w.first)
+			// A few minutes can be missing here at the beginning of each hold.
+			if w.could*minute < w.Grace().Milliseconds()-30*minute {
+				m.failf(t, w, "expired, but it could go out only for %d minutes", w.could)
 			}
 		case carried[w.ID] != "":
 			m.stats.carried++
@@ -510,11 +513,18 @@ func (m *simulation) watch(t, step int64, passing bool, low map[string]bool, awa
 			held = held || i >= 0 && !a.extra && !(low[w.SessionUUID] && b == "session") && !(w.Asked() && ok && was == i)
 		}
 		if held { // it can have been able to go out before
-			w.allowed = 0
+			if w.allowed = 0; w.Attempts == 0 {
+				w.could = 0
+			}
 			continue
 		}
 		if w.first < 0 {
 			w.first = t
+		}
+		if w.could += step; passing && w.could*minute > w.Grace().Milliseconds()+10*minute {
+			if w.over += step; w.over > 10 {
+				m.failf(t, w, "waits on after it could go out for %d minutes", w.could)
+			}
 		}
 		if !passing || away(w.SessionUUID) {
 			w.allowed = 0

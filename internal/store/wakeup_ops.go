@@ -94,6 +94,9 @@ type SessionWakeup struct {
 	// FullSessionMS and FullWeekMS are when the windows end that were full
 	// already when the session asked, 0 for one that was not.
 	FullSessionMS, FullWeekMS int64
+	// FreeMS is when it can go out, as far as is known. The time from then to
+	// ExpireMS is what is left of its grace.
+	FreeMS int64
 }
 
 // Asked reports whether the session asked for this wakeup itself.
@@ -140,8 +143,8 @@ func (s *Store) ArmWakeup(ctx context.Context, w SessionWakeup) (int64, error) {
 	}
 	res, err := s.DB.ExecContext(ctx, `
 		INSERT INTO session_wakeups
-		    (session_uuid, pid, cwd, bucket, reason, armed_ms, due_ms, expire_ms, account_id, since_ms, peak_pct)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		    (session_uuid, pid, cwd, bucket, reason, armed_ms, due_ms, expire_ms, account_id, since_ms, peak_pct, free_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (session_uuid, bucket, account_id) WHERE outcome = '' AND bucket <> 'at'
 		DO UPDATE SET
 		    pid        = excluded.pid,
@@ -152,9 +155,10 @@ func (s *Store) ArmWakeup(ctx context.Context, w SessionWakeup) (int64, error) {
 		    peak_pct   = excluded.peak_pct,
 		    attempts   = 0,
 		    note       = '',
-		    expire_ms  = CASE WHEN asked_ms > 0 THEN excluded.due_ms + (expire_ms - due_ms)
+		    free_ms    = excluded.free_ms,
+		    expire_ms  = CASE WHEN asked_ms > 0 THEN excluded.due_ms + ?
 		                      ELSE excluded.expire_ms END`,
-		w.SessionUUID, w.PID, w.Cwd, w.Bucket, w.Reason, w.ArmedMS, w.DueMS, w.ExpireMS, w.AccountID, w.SinceMS, w.PeakPct)
+		w.SessionUUID, w.PID, w.Cwd, w.Bucket, w.Reason, w.ArmedMS, w.DueMS, w.ExpireMS, w.AccountID, w.SinceMS, w.PeakPct, w.DueMS, RequestGrace.Milliseconds())
 	if err != nil {
 		return 0, err
 	}
@@ -243,8 +247,8 @@ func (s *Store) RequestWakeup(ctx context.Context, w SessionWakeup) (SessionWake
 	rows, err := s.queryWakeups(ctx, `
 		INSERT INTO session_wakeups
 		    (session_uuid, pid, cwd, bucket, armed_ms, due_ms, expire_ms,
-		     account_id, asked_ms, ask_note, since_ms, peak_pct, full_session_ms, full_week_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		     account_id, asked_ms, ask_note, since_ms, peak_pct, full_session_ms, full_week_ms, free_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT `+target+`
 		DO UPDATE SET
 		    pid             = excluded.pid,
@@ -257,11 +261,12 @@ func (s *Store) RequestWakeup(ctx context.Context, w SessionWakeup) (SessionWake
 		    peak_pct        = excluded.peak_pct,
 		    full_session_ms = excluded.full_session_ms,
 		    full_week_ms    = excluded.full_week_ms,
+		    free_ms         = excluded.free_ms,
 		    attempts        = 0,
 		    note            = ''
 		RETURNING `+wakeupColumns,
 		w.SessionUUID, w.PID, w.Cwd, w.Bucket, w.AskedMS, w.DueMS, w.ExpireMS,
-		w.AccountID, w.AskedMS, w.AskNote, w.SinceMS, w.PeakPct, w.FullSessionMS, w.FullWeekMS)
+		w.AccountID, w.AskedMS, w.AskNote, w.SinceMS, w.PeakPct, w.FullSessionMS, w.FullWeekMS, w.DueMS)
 	if err != nil {
 		return SessionWakeup{}, err
 	}
@@ -273,7 +278,7 @@ func (s *Store) RequestWakeup(ctx context.Context, w SessionWakeup) (SessionWake
 
 const wakeupColumns = `id, session_uuid, pid, cwd, bucket, reason,
 	armed_ms, due_ms, expire_ms, attempts, outcome, COALESCE(resolved_ms, 0), note,
-	account_id, asked_ms, ask_note, since_ms, peak_pct, full_session_ms, full_week_ms`
+	account_id, asked_ms, ask_note, since_ms, peak_pct, full_session_ms, full_week_ms, free_ms`
 
 // queryWakeups runs a statement that yields wakeupColumns.
 func (s *Store) queryWakeups(ctx context.Context, query string, args ...any) ([]SessionWakeup, error) {
@@ -288,7 +293,7 @@ func (s *Store) queryWakeups(ctx context.Context, query string, args ...any) ([]
 		if err := rows.Scan(&w.ID, &w.SessionUUID, &w.PID, &w.Cwd, &w.Bucket, &w.Reason,
 			&w.ArmedMS, &w.DueMS, &w.ExpireMS, &w.Attempts, &w.Outcome, &w.ResolvedMS, &w.Note,
 			&w.AccountID, &w.AskedMS, &w.AskNote,
-			&w.SinceMS, &w.PeakPct, &w.FullSessionMS, &w.FullWeekMS); err != nil {
+			&w.SinceMS, &w.PeakPct, &w.FullSessionMS, &w.FullWeekMS, &w.FreeMS); err != nil {
 			return nil, err
 		}
 		out = append(out, w)
@@ -346,9 +351,9 @@ func (s *Store) CancelWakeupFor(ctx context.Context, sessionUUID string, id, now
 func (s *Store) UpdateWakeup(ctx context.Context, before, now SessionWakeup) error {
 	_, err := s.DB.ExecContext(ctx, `
 		UPDATE session_wakeups
-		   SET due_ms = ?, since_ms = ?, peak_pct = ?, expire_ms = ?, attempts = ?, note = ?
+		   SET due_ms = ?, since_ms = ?, peak_pct = ?, expire_ms = ?, free_ms = ?, attempts = ?, note = ?
 		 WHERE id = ? AND due_ms = ? AND asked_ms = ? AND outcome = ''`,
-		now.DueMS, now.SinceMS, now.PeakPct, now.ExpireMS, now.Attempts, now.Note, before.ID, before.DueMS, before.AskedMS)
+		now.DueMS, now.SinceMS, now.PeakPct, now.ExpireMS, now.FreeMS, now.Attempts, now.Note, before.ID, before.DueMS, before.AskedMS)
 	return err
 }
 

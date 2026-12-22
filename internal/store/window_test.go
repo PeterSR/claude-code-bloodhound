@@ -139,3 +139,89 @@ func TestWindowNow(t *testing.T) {
 	record(1, 2*h, true, nil, 0, 22)
 	expect("no window", "session", 2*h, Window{SeenMS: ms(2 * h), Pct: -1, PrevPct: -1})
 }
+
+// Extra usage says nothing while it pays, but the turns go on.
+func TestAFullWeekThatIsServedHoldsNothing(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	at := func(min int) int64 { return now.Add(time.Duration(min) * time.Minute).UnixMilli() }
+	type login struct {
+		dir     string
+		min     int
+		account int64
+	}
+	for _, c := range []struct {
+		name     string
+		readings map[int]int // minutes to percentages of the week
+		turns    []int
+		refused  []int
+		seen     int // when the account was last seen signed in
+		logins   []login
+		change   string
+		full     bool
+	}{
+		{name: "no turn", readings: map[int]int{-60: 100, -55: 100, -5: 100}, full: true},
+		{name: "a turn since", readings: map[int]int{-60: 100, -55: 100, -5: 100}, turns: []int{-50}},
+		{name: "a turn, and a day of readings since", readings: map[int]int{-1500: 100, -1495: 100, -5: 100, -10: 100}, turns: []int{-1400}},
+		{name: "a turn from before it was full", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-70}, full: true},
+		{name: "a turn after only one reading", readings: map[int]int{-60: 100, -5: 100}, turns: []int{-50}, full: true},
+		{name: "one misread high reading long before", readings: map[int]int{-300: 100, -295: 60, -290: 60, -60: 100, -55: 100}, turns: []int{-200}, full: true},
+		{name: "one misread low reading between", readings: map[int]int{-60: 100, -55: 100, -30: 2, -5: 100}, turns: []int{-50}},
+		{name: "99 by rounding between", readings: map[int]int{-60: 100, -55: 99, -50: 99, -45: 100}, turns: []int{-40}},
+		{name: "refused after the turn", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-50}, refused: []int{-30}, full: true},
+		{name: "refused, and another answer ended just after it", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-50, -25}, refused: []int{-30}, full: true},
+		{name: "extra usage switched on after the refusal", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-10}, refused: []int{-30}},
+		{name: "the refusal itself is written as a turn", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-50}, change: `UPDATE turns SET model = '<synthetic>', output_tokens = 0`, full: true},
+		{name: "a turn of another account", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-50}, change: `UPDATE turns SET account_id = 2`, full: true},
+		{name: "a turn after the account was last seen", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-50}, seen: -52, full: true},
+		{name: "a turn from just before the dir went to another account", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-50},
+			logins: []login{{"/a", 0, 1}, {"/b", 0, 1}, {"/a", -48, 2}}, full: true},
+		{name: "a turn after that, in a dir that did not", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-40},
+			logins: []login{{"/a", 0, 1}, {"/b", 0, 1}, {"/a", -48, 2}}},
+		{name: "a switch between two other accounts", readings: map[int]int{-60: 100, -55: 100}, turns: []int{-50},
+			logins: []login{{"/a", 0, 1}, {"/b", 0, 2}, {"/b", -48, 3}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, ctx := budgetStore(t)
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := s.DB.ExecContext(ctx, q, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`UPDATE accounts SET last_seen_ms = ? WHERE id = 1`, at(c.seen))
+			exec(`INSERT INTO accounts (id, account_uuid, org_uuid, first_seen_ms) VALUES (2, 'b', '', 0), (3, 'c', '', 0)`)
+			five, end := 10, now.Add(72*time.Hour)
+			for min, pct := range c.readings {
+				seen := now.Add(time.Duration(min) * time.Minute)
+				fiveEnd := seen.Add(time.Hour)
+				if _, err := s.RecordUsage(ctx, 1, usage.Result{OK: true, Source: usage.SourceAPI, FetchedAt: seen,
+					SessionPct: &five, SessionResetAt: &fiveEnd, WeekPct: &pct, WeekResetAt: &end}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, min := range c.turns {
+				exec(`INSERT INTO turns (session_uuid, turn_idx, ts, ts_unix_ms, model, input_tokens, output_tokens, cache_read,
+					cache_create_5m, cache_create_1h, gap_s, classification, project, source_path_hash, account_id)
+					VALUES ('s', ?, '', ?, 'some-model', 1, 1, 0, 0, 0, 0, 'normal', 'p', 'h', 1)`, i, at(min))
+			}
+			for _, min := range c.refused {
+				exec(`INSERT INTO quota_signals (session_uuid, ts_unix_ms, kind, bucket, reset_ts_unix_ms, account_id)
+					VALUES ('s', ?, 'rate_limited', 'week', ?, 1)`, at(min), end.UnixMilli())
+			}
+			for _, l := range c.logins {
+				from := int64(0)
+				if l.min != 0 {
+					from = at(l.min)
+				}
+				exec(`INSERT INTO account_logins (config_dir, from_ms, account_id) VALUES (?, ?, ?)`, l.dir, from, l.account)
+			}
+			if c.change != "" {
+				exec(c.change)
+			}
+			w, err := s.WindowNow(ctx, 1, "week", at(0))
+			if err != nil || w.EndMS != end.UnixMilli() || w.Full != c.full {
+				t.Errorf("%+v, %v, want full = %v", w, err, c.full)
+			}
+		})
+	}
+}

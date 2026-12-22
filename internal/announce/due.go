@@ -94,29 +94,32 @@ type standing struct {
 
 // stand answers both questions for one wakeup.
 //
-// ExpireMS is its grace after the first moment it can go out. While that is still
-// ahead it follows what is known of it, so that it is right also when no pass
-// runs for days and the evidence is gone by then.
+// Its grace runs only while it can go out: from FreeMS, which follows what is
+// known of that moment, so that it is right also when no pass runs for days and
+// the evidence is gone by then. A hold stops it, and what is left counts on from
+// the end of the hold. So a session that is gone for good still loses its wakeup.
 func stand(w store.SessionWakeup, opened string, l limits, now time.Time) standing {
-	nowMS, grace := now.UnixMilli(), w.Grace().Milliseconds()
+	nowMS := now.UnixMilli()
+	left := w.ExpireMS - max(w.FreeMS, nowMS)
 	st := standing{SessionWakeup: w, opened: opened}
 	bucket, until := l.holds(w, nowMS)
-	free := w.ExpireMS - grace
 	switch {
 	case opened == "":
-		st.Attempts, free, st.Note = 0, max(w.DueMS, until), ""
+		left = w.Grace().Milliseconds()
+		st.Attempts, st.FreeMS, st.Note = 0, max(w.DueMS, until), ""
 	case until > 0:
 		st.held = true
-		if w.Attempts == 0 { // otherwise it was tried, and only nobody was there
-			free = until
+		st.FreeMS = until
+		if w.Attempts == 0 { // no pass ran while it could go out
+			left = w.Grace().Milliseconds()
 		}
 	default:
-		free = min(free, nowMS)
+		st.FreeMS = min(w.FreeMS, nowMS)
 	}
 	if until > 0 && (st.held || until > w.DueMS) {
 		st.Note = fmt.Sprintf("the %s window is full until %s", budget.BucketLabel(bucket), whenfmt.Clock(time.UnixMilli(until).In(now.Location()), now))
 	}
-	st.ExpireMS = free + grace
+	st.ExpireMS = max(st.FreeMS, nowMS) + left
 	st.stale = opened != "" && !st.held && nowMS > st.ExpireMS
 	return st
 }

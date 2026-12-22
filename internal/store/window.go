@@ -176,5 +176,80 @@ func (s *Store) WindowNow(ctx context.Context, accountID int64, bucket string, n
 		}
 		evidence = append(evidence, e)
 	}
-	return WindowFrom(bucket, evidence), rows.Err()
+	if err := rows.Err(); err != nil {
+		return Window{}, err
+	}
+	w := WindowFrom(bucket, evidence)
+	if bucket == "week" && w.Full && w.Running(nowMS) {
+		served, err := s.servedWhileFull(ctx, accountOr1(accountID), w, nowMS)
+		if err != nil {
+			return Window{}, err
+		}
+		w.Full = !served
+	}
+	return w, nil
+}
+
+// inFlight is how long an answer can take that was begun before a refusal.
+const inFlight = int64(10 * time.Minute / time.Millisecond)
+
+// servedWhileFull reports whether requests of an account go on in a week that is
+// full, because extra usage pays for them. Only what was refused says so itself,
+// so the evidence is a turn from after two readings that showed the week full,
+// and after the last refusal.
+//
+// A turn has the account its config dir was signed in to, and a switch counts
+// from when it was first seen. So one from after the account was last seen, or
+// from before a dir of it went to another account, can be of that other one.
+func (s *Store) servedWhileFull(ctx context.Context, accountID int64, week Window, nowMS int64) (bool, error) {
+	began := week.EndMS - WindowLength("week").Milliseconds() - endGrid
+	since, err := s.fullSince(ctx, accountID, began, nowMS)
+	if err != nil || since == 0 {
+		return false, err
+	}
+	var served bool
+	err = s.DB.QueryRowContext(ctx, `
+		SELECT EXISTS (
+		    SELECT 1 FROM turns
+		     WHERE account_id = ?1 AND output_tokens > 0 AND model <> '<synthetic>'
+		       AND ts_unix_ms <= MIN(?2, (SELECT last_seen_ms FROM accounts WHERE id = ?1))
+		       AND ts_unix_ms > MAX(?3,
+		           (SELECT COALESCE(MAX(ts_unix_ms), 0) + ?4 FROM quota_signals
+		             WHERE kind = 'rate_limited' AND bucket = 'week' AND account_id = ?1 AND ts_unix_ms <= ?2),
+		           (SELECT COALESCE(MAX(l.from_ms), 0) FROM account_logins l
+		             WHERE l.account_id <> ?1 AND ?1 = (
+		                 SELECT p.account_id FROM account_logins p
+		                  WHERE p.config_dir = l.config_dir AND p.from_ms < l.from_ms
+		                  ORDER BY p.from_ms DESC LIMIT 1))))`,
+		accountID, nowMS, since, inFlight).Scan(&served)
+	return served, err
+}
+
+// fullSince is the second reading that showed the week full, of those since it
+// last had room, or 0. One low reading between them is a misread.
+func (s *Store) fullSince(ctx context.Context, accountID, beganMS, nowMS int64) (int64, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT ts_unix_ms, week_pct FROM usage_observations
+		 WHERE account_id = ? AND parse_ok = 1 AND week_pct IS NOT NULL AND week_pct_valid = 1
+		   AND ts_unix_ms BETWEEN ? AND ?
+		 ORDER BY ts_unix_ms DESC, id DESC`, accountID, beganMS, nowMS)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var oldest, second int64
+	for low := 0; low < 2 && rows.Next(); {
+		var ts int64
+		var pct int
+		if err := rows.Scan(&ts, &pct); err != nil {
+			return 0, err
+		}
+		switch {
+		case pct >= 100:
+			low, oldest, second = 0, ts, oldest
+		case pct < 99: // the meter rounds, so 99 says nothing
+			low++
+		}
+	}
+	return second, rows.Err()
 }

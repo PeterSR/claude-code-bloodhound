@@ -25,6 +25,10 @@ ALTER TABLE session_wakeups ADD COLUMN peak_pct INTEGER NOT NULL DEFAULT 0;
 -- were not. The session could work then, so these do not hold its wakeup back.
 ALTER TABLE session_wakeups ADD COLUMN full_session_ms INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE session_wakeups ADD COLUMN full_week_ms INTEGER NOT NULL DEFAULT 0;
+-- When it can go out, as far as is known. The time from then to expire_ms is
+-- what is left of its grace, which only runs while it can go out.
+ALTER TABLE session_wakeups ADD COLUMN free_ms INTEGER NOT NULL DEFAULT 0;
+UPDATE session_wakeups SET free_ms = due_ms;
 
 -- A session can wait for several moments on the clock (bucket 'at'), but still
 -- only once for each window of an account. One conversation can be open on two

@@ -151,21 +151,47 @@ func TestStandAndExpiry(t *testing.T) {
 		{"on time", hasReopened, 0, 120, limits{}, 121, false, false, 120 + day},
 		{"early", hasReopened, 0, 120, limits{}, 60, false, false, 60 + day},
 		{"held", hasReopened, 0, 120, full, 130, true, false, 5000 + day},
-		{"held, but it could have gone out before", hasReopened, 1, 120, full, 130, true, false, 120 + day},
-		{"held for longer than a day", hasReopened, 1, 120, full, 4000, true, false, 120 + day},
+		{"held, ten minutes after it could have gone out", hasReopened, 1, 120, full, 130, true, false, 5000 + day - 10},
+		{"held on, and the week ends earlier now", hasReopened, 1, 6000, full, 4000, true, false, 5000 + day},
 		{"the machine was off during the hold, and all of it is over", hasReopened, 0, 5000, limits{}, 5000 + day, false, false, 5000 + day},
 		{"a day later", hasReopened, 0, 120, limits{}, 120 + day, false, false, 120 + day},
 		{"more than a day later", hasReopened, 0, 120, limits{}, 121 + day, false, true, 120 + day},
-		{"after a hold, when it could have gone out before it", hasReopened, 1, 120, limits{}, 5001, false, true, 120 + day},
+		{"the hold ended early", hasReopened, 1, 6000, limits{}, 4000, false, false, 4000 + day},
+		{"the hold ended, and nobody was there for a day before and after it", hasReopened, 1, 5000 - day, limits{}, 5001, false, true, 5000},
 	} {
-		w := store.SessionWakeup{Bucket: "session", AskedMS: clock(0), DueMS: clock(120), ExpireMS: clock(c.free + day), Attempts: c.attempts}
+		w := store.SessionWakeup{Bucket: "session", AskedMS: clock(0), DueMS: clock(120), FreeMS: clock(c.free), ExpireMS: clock(c.free + day), Attempts: c.attempts}
 		st := stand(w, c.opened, c.l, time.UnixMilli(clock(c.now)))
 		if st.held != c.held || st.stale != c.stale || st.ExpireMS != clock(c.expires) || (st.Note != "") != (c.l == full) {
 			t.Errorf("%s: held %v, stale %v, expires %d, note %q", c.name, st.held, st.stale, (st.ExpireMS-clock(0))/minute, st.Note)
 		}
 	}
-	promise := store.SessionWakeup{Bucket: "session", DueMS: clock(0), ExpireMS: clock(360)}
+	promise := store.SessionWakeup{Bucket: "session", DueMS: clock(0), FreeMS: clock(0), ExpireMS: clock(360)}
 	if stand(promise, shouldHave, limits{}, time.UnixMilli(clock(360))).stale || !stand(promise, shouldHave, limits{}, time.UnixMilli(clock(361))).stale {
 		t.Error("a promise is not kept for six hours")
+	}
+}
+
+// The grace runs only while the wakeup can go out, over any number of holds. So
+// it is not lost to them, and still runs out when the session never comes back.
+func TestHoldsStopTheGrace(t *testing.T) {
+	w := store.SessionWakeup{Bucket: "session", AskedMS: clock(0), DueMS: clock(0), FreeMS: clock(0), ExpireMS: clock(24 * 60)}
+	free := 0
+	for m := int64(1); m < 20*24*60; m++ {
+		day := m / (24 * 60)
+		l := limits{}
+		if m%(24*60) >= 6*60 { // six hours a day are not held
+			l.week = win(m, (day+1)*24*60, true, 100, 100)
+		}
+		st := stand(w, hasReopened, l, time.UnixMilli(clock(m)))
+		if w = st.SessionWakeup; st.stale {
+			break
+		}
+		if !st.held {
+			w.Attempts++
+			free++
+		}
+	}
+	if free < 24*60-5 || free > 24*60+5 {
+		t.Errorf("expired after %d minutes in which it could go out", free)
 	}
 }

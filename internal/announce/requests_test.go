@@ -526,3 +526,57 @@ func TestAPromiseNoticesRoomAfterASingleReading(t *testing.T) {
 		}
 	}
 }
+
+// Extra usage pays for a full week from the start, so nothing is ever refused and
+// nothing says so. That turns go on being served does.
+func TestAFullWeekThatExtraUsagePaysForHoldsNothing(t *testing.T) {
+	for _, served := range []bool{true, false} {
+		s, ctx := announceStore(t)
+		now := time.Now().Truncate(time.Second)
+		sess := listening(t, "session-abc12345")
+		gate := onMachine(t, sess)
+		end, week := now.Add(time.Hour), now.Add(120*time.Hour)
+		reads(t, s, ctx, 1, now.Add(-5*time.Minute), 94, &end, 100, week)
+		reads(t, s, ctx, 1, now, 95, &end, 100, week)
+		promised(t, s, ctx, sess.SessionID, "session", now, time.Hour)
+		if served {
+			if _, err := s.DB.ExecContext(ctx, `UPDATE accounts SET last_seen_ms = ? WHERE id = 1`, end.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.DB.ExecContext(ctx, `INSERT INTO turns (session_uuid, turn_idx, ts, ts_unix_ms, model, input_tokens, output_tokens,
+				cache_read, cache_create_5m, cache_create_1h, gap_s, classification, project, source_path_hash, account_id)
+				VALUES ('other', 0, '', ?, 'some-model', 1, 1, 0, 0, 0, 0, 'normal', 'p', 'h', 1)`, now.Add(10*time.Minute).UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		next := end.Add(5 * time.Hour)
+		reads(t, s, ctx, 1, end.Add(time.Minute), 1, &next, 100, week)
+		if _, sent := pass(t, s, ctx, Options{Now: end.Add(2 * time.Minute), Gate: gate}); (len(sent) == 1) != served {
+			t.Errorf("served = %v: sent %v", served, sent)
+		}
+	}
+}
+
+// Nobody is there in the one pass after the window reopened, and then the week
+// is full for two days.
+func TestAHoldAfterAnAttemptDoesNotUseUpTheGrace(t *testing.T) {
+	s, ctx := announceStore(t)
+	now := time.Now().Truncate(time.Second)
+	sess := listening(t, "session-abc12345")
+	end, week := now.Add(time.Hour), now.Add(50*time.Hour)
+	reads(t, s, ctx, 1, now, 100, &end, 90, week)
+	w := asked(t, s, ctx, sess.SessionID, "session", now, time.Hour, "go on")
+	gate := onMachine(t)
+	pass(t, s, ctx, Options{Now: end.Add(time.Minute), Gate: gate})
+	gate = onMachine(t, sess)
+	next := end.Add(5 * time.Hour)
+	reads(t, s, ctx, 1, end.Add(2*time.Minute), 1, &next, 100, week)
+	for at := end.Add(3 * time.Minute); at.Before(week); at = at.Add(time.Hour) {
+		if _, sent := pass(t, s, ctx, Options{Now: at, Gate: gate}); len(sent) > 0 {
+			t.Fatalf("not held at %s: %v", at.Sub(now), sent)
+		}
+	}
+	if _, sent := pass(t, s, ctx, Options{Now: week.Add(time.Minute), Gate: gate}); len(sent) != 1 {
+		t.Errorf("after the week reopened: sent %v, %+v", sent, outcomeOf(t, s, ctx, w.ID))
+	}
+}

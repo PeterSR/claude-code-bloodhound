@@ -24,6 +24,11 @@ type databaseTimeline struct {
 	r       *rand.Rand
 	windows map[string][]trueWindow
 	opt     Options
+	// extra is when extra usage starts to pay for the week, in minutes, or 0 for
+	// never. Then nothing of it is refused, and sessions go on working.
+	extra int64
+	// served are the turns of other sessions.
+	served []int64
 	// asks makes a request now and then, when it is set.
 	asks func(d *databaseTimeline, t int64)
 	// sent is called for every message.
@@ -70,6 +75,24 @@ func (d *databaseTimeline) reading(t int64) {
 	}
 }
 
+// turns are those of another session of the account, now and then.
+func (d *databaseTimeline) turns(t int64) {
+	if _, err := d.s.DB.Exec(`UPDATE accounts SET last_seen_ms = ? WHERE id = 1`, clock(t)); err != nil {
+		d.t.Fatal(err)
+	}
+	five, week := windowAt(d.windows["session"], t), windowAt(d.windows["week"], t)
+	if five < 0 || week < 0 || !chance(d.r, 0.1) || d.windows["session"][five].raw(t) >= 100 ||
+		d.windows["week"][week].raw(t) >= 100 && (d.extra == 0 || t < d.extra) {
+		return
+	}
+	d.served = append(d.served, t)
+	if _, err := d.s.DB.Exec(`INSERT INTO turns (session_uuid, turn_idx, ts, ts_unix_ms, model, input_tokens, output_tokens, cache_read,
+		cache_create_5m, cache_create_1h, gap_s, classification, project, source_path_hash, account_id)
+		VALUES ('other', ?, '', ?, 'some-model', 1, 1, 0, 0, 0, 0, 'normal', 'p', 'h', 1)`, t, clock(t)-20000); err != nil {
+		d.t.Fatal(err)
+	}
+}
+
 func (d *databaseTimeline) refusals(t int64) {
 	for _, bucket := range []string{"session", "week", ""} {
 		of := bucket
@@ -77,7 +100,7 @@ func (d *databaseTimeline) refusals(t int64) {
 			of = "week"
 		}
 		i := windowAt(d.windows[of], t)
-		if i < 0 || !chance(d.r, 0.2) || bucket != "" && d.windows[of][i].raw(t) < 100 || bucket == "" && !chance(d.r, 0.05) {
+		if i < 0 || !chance(d.r, 0.2) || of == "week" && d.extra > 0 && t >= d.extra || bucket != "" && d.windows[of][i].raw(t) < 100 || bucket == "" && !chance(d.r, 0.05) {
 			continue
 		}
 		if _, err := d.s.DB.Exec(`INSERT INTO quota_signals (session_uuid, ts_unix_ms, kind, bucket, reset_ts_unix_ms, account_id) VALUES (?, ?, 'rate_limited', ?, ?, 1)`,
@@ -104,6 +127,7 @@ func (d *databaseTimeline) run(length int64) {
 		if !within(dark, t) {
 			d.reading(t)
 		}
+		d.turns(t)
 		d.refusals(t)
 		if d.asks != nil {
 			d.asks(d, t)
@@ -156,6 +180,9 @@ func TestPassesOverADatabase(t *testing.T) {
 	for seed := range timelines {
 		d := newDatabaseTimeline(t, seed)
 		d.asks = askInDatabase
+		if seed%2 == 1 {
+			d.extra = 1
+		}
 		notes := map[string]int{}
 		d.sent = func(at int64, text string) {
 			sent++
