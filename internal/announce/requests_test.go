@@ -545,7 +545,7 @@ func TestAFullWeekThatExtraUsagePaysForHoldsNothing(t *testing.T) {
 			}
 			if _, err := s.DB.ExecContext(ctx, `INSERT INTO turns (session_uuid, turn_idx, ts, ts_unix_ms, model, input_tokens, output_tokens,
 				cache_read, cache_create_5m, cache_create_1h, gap_s, classification, project, source_path_hash, account_id)
-				VALUES ('other', 0, '', ?, 'some-model', 1, 1, 0, 0, 0, 0, 'normal', 'p', 'h', 1)`, now.Add(10*time.Minute).UnixMilli()); err != nil {
+				VALUES ('other', 0, '', ?, 'some-model', 1, 1, 0, 0, 0, 0, 'normal', 'p', 'h', 1)`, now.Add(11*time.Minute).UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 		}

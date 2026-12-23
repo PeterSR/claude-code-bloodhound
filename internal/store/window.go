@@ -190,13 +190,14 @@ func (s *Store) WindowNow(ctx context.Context, accountID int64, bucket string, n
 	return w, nil
 }
 
-// inFlight is how long an answer can take that was begun before a refusal.
+// inFlight is how long an answer can take that was begun before the week was full.
 const inFlight = int64(10 * time.Minute / time.Millisecond)
 
 // servedWhileFull reports whether requests of an account go on in a week that is
 // full, because extra usage pays for them. Only what was refused says so itself,
 // so the evidence is a turn from after two readings that showed the week full,
-// and after the last refusal.
+// and after the last refusal. One that ended just after either can have been
+// begun before, and shows nothing.
 //
 // A turn has the account its config dir was signed in to, and a switch counts
 // from when it was first seen. So one from after the account was last seen, or
@@ -213,7 +214,7 @@ func (s *Store) servedWhileFull(ctx context.Context, accountID int64, week Windo
 		    SELECT 1 FROM turns
 		     WHERE account_id = ?1 AND output_tokens > 0 AND model <> '<synthetic>'
 		       AND ts_unix_ms <= MIN(?2, (SELECT last_seen_ms FROM accounts WHERE id = ?1))
-		       AND ts_unix_ms > MAX(?3,
+		       AND ts_unix_ms > MAX(?3 + ?4,
 		           (SELECT COALESCE(MAX(ts_unix_ms), 0) + ?4 FROM quota_signals
 		             WHERE kind = 'rate_limited' AND bucket = 'week' AND account_id = ?1 AND ts_unix_ms <= ?2),
 		           (SELECT COALESCE(MAX(l.from_ms), 0) FROM account_logins l
