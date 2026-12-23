@@ -43,7 +43,7 @@ A `bloodhound status` subcommand renders one line suitable for Claude Code's sta
 
 ## Several accounts
 
-If you run several Claude Code accounts, each with a config dir of its own, bloodhound watches them all: `~/.claude` and every `~/.claude-<name>` that Claude Code has run on, and managed homes without a name. Each account is polled on its own, and turns, limits and calibration are kept apart by who was signed in when they were spent. Set `claude_dirs` to watch only some of them, or dirs with other names. The first one is the primary account, which the dashboard and the commands show unless told otherwise. The status line shows the account of the session it is in, from the start of the session. Without `claude_dirs` that is the account `~/.claude` leads to, so it changes when `~/.claude` is switched.
+If you run several Claude Code accounts, each with a config dir of its own, bloodhound watches them all: `~/.claude` and every `~/.claude-<name>` that Claude Code has run on, and managed homes without a name. Each account is polled on its own, and turns, limits and calibration are kept apart by who was signed in when they were spent. Set `claude_dirs` to watch only some of them, or dirs with other names. The first one is the primary account, which the dashboard and the commands show unless told otherwise. Without `claude_dirs` that is the account `~/.claude` leads to, so it changes when `~/.claude` is switched. The status line shows the account of the session it is in, from the start of the session, and no data when bloodhound does not watch that account.
 
 Accounts are found as [claude-code-multi-account-spec](https://github.com/PeterSR/claude-code-multi-account-spec) describes them. `~/.claude` may be a link that is switched from one account to another: history is kept under the real directory, so it stays with the account it belongs to. Bloodhound also shares its latest endpoint reading the way that spec describes, so other tools on the machine do not have to spend the endpoint's budget again. The file holds percentages and reset times, never a token.
 
@@ -108,7 +108,7 @@ Some plans have no 5-hour limit, and their panel has no session block. Bloodhoun
 
 ## Privacy
 
-Bloodhound is local-first. Your data stays on your machine. There is no server today, and the daemon makes no outbound network calls beyond driving the local `claude` binary.
+Bloodhound is local-first. Your data stays on your machine. Bloodhound has no server of its own. The daemon asks Anthropic's usage endpoint (`api.anthropic.com`) for the limits of each account, with the login that Claude Code has stored on your machine, and runs the local `claude` binary. That request holds nothing about your sessions, and bloodhound itself contacts nothing else.
 
 The "Join the pack" feature is the planned opt-in to that. Why have one at all: most of the interesting questions about Claude Code's subscription only get sharp answers when you can compare across installs. Examples:
 
