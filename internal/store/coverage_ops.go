@@ -74,6 +74,8 @@ type CoverageRow struct {
 type CoverageReport struct {
 	ProjectsDir string        `json:"projects_dir"`
 	Rows        []CoverageRow `json:"rows"`
+	// Unreadable is what could not be looked into, so files in it are not counted.
+	Unreadable []string `json:"unreadable,omitempty"`
 }
 
 // AnyMissing reports whether any shape has a nonzero Missing count. This
@@ -272,18 +274,24 @@ func (s *Store) CheckCoverage(ctx context.Context, opts CoverageOptions) (Covera
 	}
 
 	var files []classifiedFile
+	var unreadable []string
 	for _, dir := range projectsDirs {
 		projectsDir := config.ProjectsDirKey(dir)
 		if _, statErr := os.Stat(projectsDir); errors.Is(statErr, fs.ErrNotExist) {
 			continue
 		} else if statErr != nil && opts.ProjectsDir == "" {
-			continue // doctor names it among the dirs, and the others still count
+			unreadable = append(unreadable, projectsDir)
+			continue
 		} else if statErr != nil {
 			return CoverageReport{}, statErr
 		}
 		walkErr := filepath.WalkDir(projectsDir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
-				return err
+				// The rest still counts. What is gone since it was listed is no gap.
+				if !errors.Is(err, fs.ErrNotExist) {
+					unreadable = append(unreadable, p)
+				}
+				return nil
 			}
 			if d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
 				return nil
@@ -331,6 +339,7 @@ func (s *Store) CheckCoverage(ctx context.Context, opts CoverageOptions) (Covera
 
 	report := computeCoverage(files, ingestedHashes, trailUUIDs, minFileSize)
 	report.ProjectsDir = strings.Join(projectsDirs, ", ")
+	report.Unreadable = unreadable
 	return report, nil
 }
 

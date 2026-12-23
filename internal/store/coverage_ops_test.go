@@ -341,3 +341,31 @@ func writeTestFile(t *testing.T, path, content string) {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
+
+// One projects dir that cannot be read is named, and the others are still counted.
+func TestCheckCoverage_OneUnreadable(t *testing.T) {
+	home := t.TempDir()
+	for _, k := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME"} {
+		t.Setenv(k, home)
+	}
+	s := openTestStore(t)
+	for _, name := range []string{".claude-a", ".claude-b"} {
+		writeTestFile(t, filepath.Join(home, name, ".claude.json"), "{}")
+		writeTestFile(t, filepath.Join(home, name, "projects", "p", "x.jsonl"), strings.Repeat("x", 6000))
+	}
+	closed := filepath.Join(home, ".claude-a", "projects")
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(closed, 0o700)
+	if _, err := os.ReadDir(closed); err == nil {
+		t.Skip("this user can read everything")
+	}
+	report, err := s.CheckCoverage(context.Background(), CoverageOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TotalMissing() != 1 || len(report.Unreadable) != 1 || report.Unreadable[0] != closed {
+		t.Errorf("%+v", report)
+	}
+}

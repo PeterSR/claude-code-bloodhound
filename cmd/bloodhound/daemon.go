@@ -272,7 +272,27 @@ func durationS(override, configured, fallback int) time.Duration {
 type claudeDirs struct {
 	mu   sync.Mutex
 	last []string
-	said string // the error that was logged last, until it is over
+	said string            // the error that was logged last, until it is over
+	away map[string]string // the same for the login of each dir
+}
+
+// cannotRead logs why the login of a dir cannot be read, once until it can be
+// again. A nil err says that it can.
+func (c *claudeDirs) cannotRead(w io.Writer, dir string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		delete(c.away, dir)
+		return
+	}
+	if c.away[dir] == err.Error() {
+		return
+	}
+	if c.away == nil {
+		c.away = map[string]string{}
+	}
+	c.away[dir] = err.Error()
+	fmt.Fprintf(w, "[daemon] poll %s: account: %v\n", dir, err)
 }
 
 // current returns the dirs to watch. When the config cannot be read, or no dir
@@ -345,8 +365,8 @@ func runPollDue(ctx context.Context, cfg config.Config, s *store.Store, w io.Wri
 			continue
 		}
 		accountID, ident, err := account.Observe(ctx, s, dir, time.Now())
+		liveClaudeDirs.cannotRead(w, dir, err)
 		if err != nil {
-			fmt.Fprintf(w, "[daemon] poll %s: account: %v\n", dir, err)
 			cadence.Defer(dir)
 			continue
 		}

@@ -59,7 +59,7 @@
         "type": "string"
       },
       "default": [],
-      "description": "Claude Code config dirs to watch, one per account if you run several with CLAUDE_CONFIG_DIR. Each is ingested and polled for /usage on its own, and usage is kept apart per account. Empty means every account found on the machine: ~/.claude and each ~/.claude-<name>. The first one listed is the primary account."
+      "description": "Claude Code config dirs to watch, one per account if you run several with CLAUDE_CONFIG_DIR. Each is ingested and polled for /usage on its own, and usage is kept apart per account. Empty means every account found on the machine: ~/.claude, each ~/.claude-<name> that Claude Code has run on, and managed homes without a name. The first one listed is the primary account."
     },
     "statusline_prefix": {
       "type": "string",

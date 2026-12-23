@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -323,6 +322,9 @@ var doctorCmd = &cobra.Command{
 // the counting (what's on disk, what's ingested, what's a legitimate
 // skip) happens in store.CheckCoverage.
 func printCoverageHuman(w io.Writer, cov store.CoverageReport) {
+	for _, p := range cov.Unreadable {
+		fmt.Fprintf(w, "  %s cannot be read, so it is not counted\n", p)
+	}
 	for _, row := range cov.Rows {
 		flag := ""
 		if row.Missing > 0 {
@@ -443,10 +445,28 @@ func doctorAccounts(ctx context.Context, w io.Writer, s *store.Store, rep *docto
 		rep.Errors = append(rep.Errors, fmt.Sprintf("claude_dirs: %v", err))
 		return
 	}
-	for _, d := range dirs {
-		cd := doctorClaudeDir{Dir: d, StateFile: config.ClaudeStateFile(d), AccountID: current[config.ClaudeDirKey(d)]}
+	gone, err := config.UnavailableClaudeDirs(cfg)
+	if err != nil {
+		rep.Errors = append(rep.Errors, fmt.Sprintf("claude_dirs: %v", err))
+	}
+	// One dir can be there under several names, such as ~/.claude and its own.
+	away := map[string]string{}
+	for d, why := range gone {
+		away[config.ClaudeDirKey(d)] = why
+	}
+	said := map[string]bool{}
+	for _, d := range slices.Concat(dirs, slices.Sorted(maps.Keys(gone))) {
+		key := config.ClaudeDirKey(d)
+		if said[key] {
+			continue
+		}
+		said[key] = true
+		cd := doctorClaudeDir{Dir: d, StateFile: config.ClaudeStateFile(d), AccountID: current[key]}
 		ident, err := account.Read(d)
 		switch {
+		case away[key] != "":
+			cd.Error = away[key]
+			fmt.Fprintf(w, "  dir %s: cannot be read now (%s), so its sessions are left alone until it can\n", d, away[key])
 		case err != nil:
 			cd.Error = err.Error()
 			fmt.Fprintf(w, "  dir %s: ERROR: %v\n", d, err)
@@ -461,18 +481,5 @@ func doctorAccounts(ctx context.Context, w io.Writer, s *store.Store, rep *docto
 			fmt.Fprintf(w, "  dir %s: %s\n", d, who)
 		}
 		rep.ClaudeDirs = append(rep.ClaudeDirs, cd)
-	}
-	gone, err := config.UnavailableClaudeDirs(cfg)
-	if err != nil {
-		rep.Errors = append(rep.Errors, fmt.Sprintf("claude_dirs: %v", err))
-	}
-	for _, d := range slices.Sorted(maps.Keys(gone)) {
-		fmt.Fprintf(w, "  dir %s: cannot be read now (%s), so its sessions are left alone until it can\n", d, gone[d])
-		if i := slices.IndexFunc(rep.ClaudeDirs, func(cd doctorClaudeDir) bool { return cd.Dir == d }); i >= 0 {
-			rep.ClaudeDirs[i].Error = cmp.Or(rep.ClaudeDirs[i].Error, gone[d])
-			continue
-		}
-		rep.ClaudeDirs = append(rep.ClaudeDirs, doctorClaudeDir{Dir: d, StateFile: config.ClaudeStateFile(d),
-			AccountID: current[config.ClaudeDirKey(d)], Error: gone[d]})
 	}
 }
