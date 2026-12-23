@@ -272,6 +272,7 @@ func durationS(override, configured, fallback int) time.Duration {
 type claudeDirs struct {
 	mu   sync.Mutex
 	last []string
+	said string // the error that was logged last, until it is over
 }
 
 // current returns the dirs to watch. When the config cannot be read, or no dir
@@ -285,11 +286,14 @@ func (c *claudeDirs) current(w io.Writer) []string {
 	if err == nil {
 		var dirs []string
 		if dirs, err = config.ClaudeConfigDirs(cfg); err == nil {
-			c.last = dirs
+			c.last, c.said = dirs, ""
 			return dirs
 		}
 	}
-	fmt.Fprintf(w, "[daemon] claude_dirs: %v (using the last list: %v)\n", err, c.last)
+	if c.said != err.Error() {
+		c.said = err.Error()
+		fmt.Fprintf(w, "[daemon] claude_dirs: %v (using the last list: %v)\n", err, c.last)
+	}
 	return c.last
 }
 

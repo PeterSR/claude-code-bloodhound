@@ -146,7 +146,7 @@ func (d Desk) wake(ctx context.Context, sess ccsock.Session, req Request, now ti
 		case errors.Is(err, account.ErrNotSeen) || err == nil && !metered:
 			why := "bloodhound has not read the account of this session yet. Send it again in a few minutes."
 			if !metered {
-				why = "this session does not run on a Claude subscription, so there is no limit window to wait for."
+				why = "no Claude subscription is known for this session, so there is no limit window to wait for."
 			}
 			return fmt.Sprintf("Not noted: %s %s", why, insteadAt), false, nil
 		case err != nil:
@@ -299,7 +299,7 @@ func (d Desk) left(ctx context.Context, sess ccsock.Session, now time.Time) (str
 	case err != nil && !errors.Is(err, account.ErrNotSeen):
 		return "", false, err
 	case !metered:
-		return "This session does not run on a Claude subscription, so there are no limits to read.", false, nil
+		return "No Claude subscription is known for this session, so there are no limits to read.", false, nil
 	}
 	pool, err := nowstate.Compute(ctx, d.Store, acct.ID, now)
 	if err != nil {

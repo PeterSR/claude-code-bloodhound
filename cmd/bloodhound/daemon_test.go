@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/config"
@@ -43,7 +44,13 @@ func TestClaudeDirs_KeepsTheLastListThatWorked(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 	breakConfig()
-	if got := c.current(io.Discard); !slices.Equal(got, want) {
-		t.Errorf("after the config broke: %v, want %v", got, want)
+	var log strings.Builder
+	for range 3 {
+		if got := c.current(&log); !slices.Equal(got, want) {
+			t.Errorf("after the config broke: %v, want %v", got, want)
+		}
+	}
+	if n := strings.Count(log.String(), "\n"); n != 1 {
+		t.Errorf("logged %d times: %s", n, log.String())
 	}
 }

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -441,7 +444,7 @@ func doctorAccounts(ctx context.Context, w io.Writer, s *store.Store, rep *docto
 		return
 	}
 	for _, d := range dirs {
-		cd := doctorClaudeDir{Dir: d, StateFile: account.StateFile(d), AccountID: current[config.ClaudeDirKey(d)]}
+		cd := doctorClaudeDir{Dir: d, StateFile: config.ClaudeStateFile(d), AccountID: current[config.ClaudeDirKey(d)]}
 		ident, err := account.Read(d)
 		switch {
 		case err != nil:
@@ -458,5 +461,18 @@ func doctorAccounts(ctx context.Context, w io.Writer, s *store.Store, rep *docto
 			fmt.Fprintf(w, "  dir %s: %s\n", d, who)
 		}
 		rep.ClaudeDirs = append(rep.ClaudeDirs, cd)
+	}
+	gone, err := config.UnavailableClaudeDirs(cfg)
+	if err != nil {
+		rep.Errors = append(rep.Errors, fmt.Sprintf("claude_dirs: %v", err))
+	}
+	for _, d := range slices.Sorted(maps.Keys(gone)) {
+		fmt.Fprintf(w, "  dir %s: cannot be read now (%s), so its sessions are left alone until it can\n", d, gone[d])
+		if i := slices.IndexFunc(rep.ClaudeDirs, func(cd doctorClaudeDir) bool { return cd.Dir == d }); i >= 0 {
+			rep.ClaudeDirs[i].Error = cmp.Or(rep.ClaudeDirs[i].Error, gone[d])
+			continue
+		}
+		rep.ClaudeDirs = append(rep.ClaudeDirs, doctorClaudeDir{Dir: d, StateFile: config.ClaudeStateFile(d),
+			AccountID: current[config.ClaudeDirKey(d)], Error: gone[d]})
 	}
 }

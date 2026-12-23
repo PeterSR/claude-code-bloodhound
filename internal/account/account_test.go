@@ -4,16 +4,18 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 )
 
 func TestStateFile_DefaultDirLivesBesideIt(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	if got, want := StateFile(filepath.Join(home, ".claude")), filepath.Join(home, ".claude.json"); got != want {
+	if got, want := config.ClaudeStateFile(filepath.Join(home, ".claude")), filepath.Join(home, ".claude.json"); got != want {
 		t.Errorf("default dir state file = %s, want %s", got, want)
 	}
 	work := filepath.Join(home, ".claude-work")
-	if got, want := StateFile(work), filepath.Join(work, ".claude.json"); got != want {
+	if got, want := config.ClaudeStateFile(work), filepath.Join(work, ".claude.json"); got != want {
 		t.Errorf("custom dir state file = %s, want %s", got, want)
 	}
 }
@@ -56,5 +58,25 @@ func TestRead(t *testing.T) {
 	write(`{"oauthAccount":{"accountUu`)
 	if _, err := Read(dir); err == nil {
 		t.Error("torn state file read as a valid login")
+	}
+}
+
+// A dir or a state file that is not there now is not a logout: that would give
+// the dir another account.
+func TestReadOfWhatIsNotThereNow(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".claude-work")
+	if id, err := Read(dir); err == nil {
+		t.Errorf("no dir: %+v", id)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "drive", "state"), filepath.Join(dir, ".claude.json")); err != nil {
+		t.Skip(err)
+	}
+	if id, err := Read(dir); err == nil {
+		t.Errorf("a state file behind a link into nowhere: %+v", id)
 	}
 }

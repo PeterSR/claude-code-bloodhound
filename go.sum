@@ -1,9 +1,9 @@
 git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3 h1:N3IGoHHp9pb6mj1cbXbuaSXV/UMKwmbKLf53nQmtqMA=
 git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3/go.mod h1:QtOLZGz8olr4qH2vWK0QH0w0O4T9fEIjMuWpKUsH7nc=
-github.com/PeterSR/claude-code-multi-account-spec/go v0.4.0 h1:njIhmqCKuF9Gi6Ws/QBWLrEUv7kGtgMDd7z51L+OYB8=
-github.com/PeterSR/claude-code-multi-account-spec/go v0.4.0/go.mod h1:X0Nn5x398F2Ze9xGdEu2uoPP0FZeSTGCDNYOPTtAI4w=
-github.com/PeterSR/claude-code-socket-transport v0.3.0 h1:XpzUOziZrYbVoaED0dO3gjmYsePPzHjOBa6PT0XkWT4=
-github.com/PeterSR/claude-code-socket-transport v0.3.0/go.mod h1:1yvY3z10T2zUVT0Y06DzROw9Mlg5SPme8+Wjak//gYo=
+github.com/PeterSR/claude-code-multi-account-spec/go v0.5.0 h1:saXzXJin0QtmEC6MqsffaRF3aDl2Cpji0gSNvsJxebw=
+github.com/PeterSR/claude-code-multi-account-spec/go v0.5.0/go.mod h1:X0Nn5x398F2Ze9xGdEu2uoPP0FZeSTGCDNYOPTtAI4w=
+github.com/PeterSR/claude-code-socket-transport v0.4.0 h1:m0JuDb57NZpSLRrt5e80E0tZmmh0WGlWUZ7OrwXU8Js=
+github.com/PeterSR/claude-code-socket-transport v0.4.0/go.mod h1:iuUY6FqcgIBwYYuDDshx6ypoIdFnPfLkxHtd3310YBU=
 github.com/PeterSR/claude-code-weaverbird v0.3.0 h1:seGVrWtntWz/ZD+CDKFVyB12gFRM2HSMoeFDpEOg2LY=
 github.com/PeterSR/claude-code-weaverbird v0.3.0/go.mod h1:593wUH9JFeb1pgjWa5tfHLko/T63WF50SmJBjKNFiEQ=
 github.com/bep/debounce v1.2.1 h1:v67fRdBA9UQu2NhLFXrSg0Brw7CexQekrBwDMM8bzeY=

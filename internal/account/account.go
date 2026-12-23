@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/config"
@@ -27,16 +26,6 @@ type Identity struct {
 	// Vertex). Such a dir gets a synthetic per-dir account and has no /usage
 	// meter to poll.
 	OAuth bool
-}
-
-// StateFile is where Claude Code keeps a config dir's global state. With
-// CLAUDE_CONFIG_DIR unset that is ~/.claude.json, beside the dir rather than
-// in it; with it set, it is inside the dir.
-func StateFile(dir string) string {
-	if config.IsDefaultClaudeDir(dir) {
-		return filepath.Join(filepath.Dir(dir), ".claude.json")
-	}
-	return filepath.Join(dir, ".claude.json")
 }
 
 type stateFile struct {
@@ -53,20 +42,27 @@ type stateFile struct {
 // Read reports who dir is logged in to. A missing state file, or one with no
 // OAuth login, is not an error: it yields the dir's synthetic account. A state
 // file that exists but will not parse is an error, because Claude Code
-// rewrites it constantly and a torn read must not be mistaken for a logout.
+// rewrites it constantly and a torn read must not be mistaken for a logout. So is
+// a dir, or a state file behind a link, that is not there now.
 func Read(dir string) (Identity, error) {
 	synthetic := Identity{AccountIdentity: store.AccountIdentity{AccountUUID: "dir:" + config.ClaudeDirKey(dir)}}
 
-	data, err := os.ReadFile(StateFile(dir))
-	if os.IsNotExist(err) {
-		return synthetic, nil
+	file := config.ClaudeStateFile(dir)
+	data, err := os.ReadFile(file)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, serr := os.Stat(dir); serr != nil {
+			return Identity{}, serr
+		}
+		if _, lerr := os.Lstat(file); errors.Is(lerr, os.ErrNotExist) {
+			return synthetic, nil
+		}
 	}
 	if err != nil {
 		return Identity{}, err
 	}
 	var sf stateFile
 	if err := json.Unmarshal(data, &sf); err != nil {
-		return Identity{}, fmt.Errorf("parse %s: %w", StateFile(dir), err)
+		return Identity{}, fmt.Errorf("parse %s: %w", file, err)
 	}
 	oa := sf.OAuthAccount
 	if oa == nil || oa.AccountUUID == "" {
@@ -111,7 +107,8 @@ func Current(ctx context.Context, s *store.Store, dir string) (store.Account, Id
 }
 
 // Spending is the recorded account whose limits a session spends, and whether it
-// has any.
+// has any. One whose settings replace the login, with an API key for example, has
+// none that is known.
 //
 // That is who its config dir is signed in to at this moment. The account of the
 // session's newest turn, which the rest of bloodhound goes by, lags behind a
@@ -121,7 +118,11 @@ func Spending(ctx context.Context, s *store.Store, sessionUUID, dir string) (acc
 	if dir != "" {
 		acct, ident, err := Current(ctx, s, dir)
 		if err == nil || errors.Is(err, ErrNotSeen) {
-			return acct, ident.OAuth, err
+			replaced, rerr := config.LoginReplacedBy(dir)
+			if rerr != nil {
+				return store.Account{}, false, rerr
+			}
+			return acct, ident.OAuth && len(replaced) == 0, err
 		}
 	}
 	id, err := s.AccountForSessionIn(ctx, sessionUUID, config.ClaudeDirKey(dir))

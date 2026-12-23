@@ -41,6 +41,21 @@ func TestCurrentFollowsTheLoginAndRecordsNothing(t *testing.T) {
 	if a, _, err := Current(ctx, s, dir); err != nil || a.ID != id {
 		t.Errorf("Current = %d, %v, want %d", a.ID, err, id)
 	}
+	t.Setenv("ANTHROPIC_API_KEY", "of this process, not of the session")
+	for settings, want := range map[string]bool{
+		`{}`:                                     true,
+		`{"env":{"ANTHROPIC_API_KEY":" "}}`:      true,
+		`{"env":{"ANTHROPIC_API_KEY":"x"}}`:      false,
+		`{"env":{"CLAUDE_CODE_USE_MANTLE":"1"}}`: false,
+		`{"apiKeyHelper":"x"}`:                   false,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if a, metered, err := Spending(ctx, s, "session", dir); err != nil || a.ID != id || metered != want {
+			t.Errorf("Spending with %s = %d, %v, %v, want metered %v", settings, a.ID, metered, err, want)
+		}
+	}
 	before, _ := s.ListAccounts(ctx)
 	login("acc-2")
 	if _, _, err := Current(ctx, s, dir); !errors.Is(err, ErrNotSeen) {

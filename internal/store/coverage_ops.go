@@ -276,6 +276,8 @@ func (s *Store) CheckCoverage(ctx context.Context, opts CoverageOptions) (Covera
 		projectsDir := config.ProjectsDirKey(dir)
 		if _, statErr := os.Stat(projectsDir); errors.Is(statErr, fs.ErrNotExist) {
 			continue
+		} else if statErr != nil && opts.ProjectsDir == "" {
+			continue // doctor names it among the dirs, and the others still count
 		} else if statErr != nil {
 			return CoverageReport{}, statErr
 		}

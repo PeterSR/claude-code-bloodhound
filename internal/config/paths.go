@@ -4,9 +4,11 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	multiaccount "github.com/PeterSR/claude-code-multi-account-spec/go"
@@ -162,57 +164,188 @@ func ClaudeConfigDirs(cfg Config) ([]string, error) {
 	return out, nil
 }
 
+// claudeInputs is this machine as the claude-code-multi-account library sees it.
+// Which account this process was started on, and with which key, says nothing
+// about the sessions that are watched, so that is left out.
+func claudeInputs() (multiaccount.Inputs, error) {
+	in, err := multiaccount.FromProcess()
+	if err != nil {
+		return in, fmt.Errorf("find Claude Code accounts: %w", err)
+	}
+	maps.DeleteFunc(in.Env, func(k, _ string) bool {
+		return strings.HasPrefix(k, "CLAUDE_") || strings.HasPrefix(k, "ANTHROPIC_")
+	})
+	return in, nil
+}
+
+// detectClaude finds the machine's accounts. Its result is nil when Claude Code
+// has not been used here. A home directory that cannot be listed is an error,
+// because every account but ~/.claude would be missing.
+func detectClaude() (*multiaccount.Detected, error) {
+	in, err := claudeInputs()
+	if err != nil {
+		return nil, err
+	}
+	found, err := multiaccount.Detect(in, multiaccount.DetectOptions{NoLogins: true})
+	var known *multiaccount.Error
+	if errors.As(err, &known) && known.Code == multiaccount.CodeClaudeNotFound {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find Claude Code accounts: %w", err)
+	}
+	for _, w := range found.Warnings {
+		// Without the homes directory only homes that have no name are missing.
+		if w.Code == multiaccount.WarnListingFailed && filepath.Base(w.Path) != "homes" {
+			return nil, fmt.Errorf("find Claude Code accounts: %s: %s", w.Path, w.Message)
+		}
+	}
+	return found, nil
+}
+
 // discoverClaudeDirs finds the machine's accounts as the
 // claude-code-multi-account spec describes them.
 func discoverClaudeDirs() ([]string, error) {
-	in, err := multiaccount.FromProcess()
-	if err != nil {
-		return nil, fmt.Errorf("find Claude Code accounts: %w", err)
-	}
-	found, err := multiaccount.SelectAccounts(in, nil)
-	if err != nil {
-		return nil, fmt.Errorf("find Claude Code accounts: %w", err)
-	}
 	def, err := DefaultClaudeDir()
 	if err != nil {
 		return nil, err
 	}
-	var dirs []string
-	for _, a := range found {
-		if ClaudeDirKey(a.ConfigDir) == ClaudeDirKey(def) {
-			dirs = append([]string{a.ConfigDir}, dirs...)
+	found, err := detectClaude()
+	if err != nil {
+		return nil, err
+	}
+	if found == nil {
+		return []string{def}, nil // where Claude Code will be
+	}
+	key := ClaudeDirKey(def)
+	var first, rest []string
+	for _, a := range found.Accounts {
+		if a.Key == key {
+			first = append(first, a.ConfigDir)
 		} else {
-			dirs = append(dirs, a.ConfigDir)
+			rest = append(rest, a.ConfigDir)
 		}
 	}
+	// One that cannot be read now is left out until it can. ~/.claude keeps its
+	// place, or another account would be the primary one meanwhile.
+	for _, a := range found.Unavailable {
+		if len(first) == 0 && a.Key == key {
+			first = append(first, a.ConfigDir)
+		}
+	}
+	dirs := append(first, rest...)
 	if len(dirs) == 0 {
 		return nil, ErrNoClaudeDirs
 	}
 	return dirs, nil
 }
 
+// UnavailableClaudeDirs returns the accounts that are there but cannot be read
+// now, each with the reason, unless claude_dirs says what to watch.
+func UnavailableClaudeDirs(cfg Config) (map[string]string, error) {
+	if slices.ContainsFunc(cfg.ClaudeDirs, func(d string) bool { return strings.TrimSpace(d) != "" }) {
+		return nil, nil
+	}
+	found, err := detectClaude()
+	if err != nil || found == nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, a := range found.Unavailable {
+		out[a.ConfigDir] = a.State
+	}
+	return out, nil
+}
+
 // ClaudeDirKey is the name to store something about a config dir under: its
 // real path. ~/.claude and ~/.claude-<name> can be links that are switched or
 // renamed, and the files behind them must not change owner when that happens.
+// A dir that is not there now, on a drive for example, keeps its key.
 func ClaudeDirKey(dir string) string {
-	if runtime.GOOS == "windows" {
-		// Links to directories are usually junctions there, which EvalSymlinks
-		// does not follow.
-		for range 40 {
-			target, err := os.Readlink(dir)
-			if err != nil {
-				break
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(dir), target)
-			}
-			dir = target
+	if dir == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	key, err := multiaccount.ConfigDirKey(multiaccount.Inputs{Platform: claudePlatform(), FS: multiaccount.OSFS{}}, abs)
+	if err != nil {
+		return abs
+	}
+	return key
+}
+
+func claudePlatform() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return multiaccount.PlatformDarwin
+	case "windows":
+		return multiaccount.PlatformWin32
+	}
+	return multiaccount.PlatformLinux
+}
+
+// ClaudeStateFile is where Claude Code keeps a config dir's global state. For
+// ~/.claude that is ~/.claude.json, beside the dir rather than in it, and for
+// any other dir it is inside. A dir without one that ~/.claude leads to has been
+// used as ~/.claude only, so its state is beside that too.
+func ClaudeStateFile(dir string) string {
+	file, _ := claudeState(dir)
+	return file
+}
+
+// claudeState also says whether Claude Code uses dir as ~/.claude.
+func claudeState(dir string) (file string, asDefault bool) {
+	if IsDefaultClaudeDir(dir) {
+		return filepath.Clean(dir) + ".json", true
+	}
+	own := filepath.Join(dir, ".claude.json")
+	if _, err := os.Lstat(own); !errors.Is(err, os.ErrNotExist) {
+		return own, false
+	}
+	in, err := claudeInputs()
+	if err != nil {
+		return own, false
+	}
+	a, err := multiaccount.AccountAt(in, dir, multiaccount.DetectOptions{NoLogins: true})
+	if err != nil {
+		return own, false
+	}
+	_, byPath := a.LaunchEnv.Set[multiaccount.EnvConfigDir]
+	return a.GlobalConfig, !byPath
+}
+
+// ClaudeEnv is env for a claude that is to run on dir's account. What this
+// process inherited about accounts is dropped first, so that the default dir
+// really is the default. Empty means the default dir.
+func ClaudeEnv(env []string, dir string) []string {
+	change := multiaccount.EnvDelta{
+		Set: map[string]string{},
+		Unset: []string{multiaccount.EnvConfigDir, multiaccount.EnvMultiAccount, multiaccount.EnvSource,
+			multiaccount.EnvSecureStorageConfigDir},
+	}
+	if dir != "" {
+		if _, asDefault := claudeState(dir); !asDefault {
+			change.Set[multiaccount.EnvConfigDir] = dir
 		}
 	}
-	if real, err := filepath.EvalSymlinks(dir); err == nil {
-		return real
+	return multiaccount.ApplyEnv(claudePlatform(), env, change)
+}
+
+// LoginReplacedBy names what in the settings of a config dir makes its sessions
+// use something else than the login of the dir, such as an API key. It cannot
+// see what a single session was started with.
+func LoginReplacedBy(dir string) ([]string, error) {
+	in, err := claudeInputs()
+	if err != nil {
+		return nil, err
 	}
-	return filepath.Clean(dir)
+	a, err := multiaccount.AccountAt(in, dir, multiaccount.DetectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return a.OverriddenBy, nil
 }
 
 // ClaudeDirAddress is the path to read a config dir at. That is dir itself,

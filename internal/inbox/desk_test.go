@@ -49,14 +49,14 @@ func TestARequestThatCannotBeNotedSaysWhyAndWhatToDo(t *testing.T) {
 			if _, _, err := account.Observe(context.Background(), m.s, m.dir("work"), now); err != nil {
 				m.t.Fatal(err)
 			}
-		}, "wake me on reset", []string{"does not run on a Claude subscription"}},
+		}, "wake me on reset", []string{"no Claude subscription is known"}},
 		{"another window refused until later", func(m *machine) {
 			m.reading("work", now.Add(-6*time.Hour), 90, now.Add(-time.Hour))
 			m.refusal("work", "week", now.Add(-time.Minute), now.Add(40*time.Hour))
 		}, "wake me on reset", []string{"has reopened already, 1h ago"}},
 		{"no subscription", func(m *machine) {
 			_ = os.WriteFile(filepath.Join(m.dir("work"), ".claude.json"), []byte(`{}`), 0o600)
-		}, "wake me on reset", []string{"does not run on a Claude subscription"}},
+		}, "wake me on reset", []string{"no Claude subscription is known"}},
 		{"account not seen", func(m *machine) {
 			_ = os.WriteFile(filepath.Join(m.dir("work"), ".claude.json"), []byte(`{"oauthAccount":{"accountUuid":"new"}}`), 0o600)
 		}, "wake me on reset", []string{"has not read the account", "a few minutes"}},

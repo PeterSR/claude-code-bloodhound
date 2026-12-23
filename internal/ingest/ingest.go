@@ -269,18 +269,23 @@ func ingestFiles(ctx context.Context, s *store.Store, opts Options, files []sess
 }
 
 // olderCopy reports whether the stored turns of a session come from another
-// file that still exists and goes on at least as long as this one.
+// file that still exists and goes on at least as long as this one. When all of
+// that file's dir is gone, a drive may not be mounted, so nothing is given up for
+// a shorter copy.
 func olderCopy(ctx context.Context, s *store.Store, path, hash string, fr FileResult) (bool, error) {
 	stored, err := s.SessionSource(ctx, fr.SessionUUID)
 	if err != nil || stored.Turns == 0 || stored.PathHash == hash || stored.Path == "" {
 		return false, err
 	}
 	other, err := os.Stat(stored.Path)
-	if err != nil {
-		return false, nil // moved or deleted: this is the file now
+	gone := errors.Is(err, fs.ErrNotExist)
+	if gone {
+		if _, err := os.Stat(projectsDirOf(stored.Path)); err == nil {
+			return false, nil // moved or deleted: this is the file now
+		}
 	}
 	// The path can be an older spelling of this one.
-	if this, err := os.Stat(path); err != nil || os.SameFile(this, other) {
+	if this, serr := os.Stat(path); serr != nil || err == nil && os.SameFile(this, other) {
 		return false, nil
 	}
 	var last int64
@@ -290,7 +295,19 @@ func olderCopy(ctx context.Context, s *store.Store, path, hash string, fr FileRe
 	if last != stored.LastTurnMS {
 		return last < stored.LastTurnMS, nil
 	}
+	if gone {
+		return len(fr.Turns) < stored.Turns, nil
+	}
 	return len(fr.Turns) <= stored.Turns, nil
+}
+
+// projectsDirOf is the projects dir a transcript is in, however deep.
+func projectsDirOf(path string) string {
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if filepath.Base(dir) == "projects" || dir == filepath.Dir(dir) {
+			return dir
+		}
+	}
 }
 
 // sessionUUIDFromPath derives the session UUID from a JSONL path the

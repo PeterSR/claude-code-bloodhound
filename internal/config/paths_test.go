@@ -138,3 +138,94 @@ func TestClaudeDirKey_WindowsJunction(t *testing.T) {
 		t.Errorf("key %s, want %s", got, want)
 	}
 }
+
+func TestClaudeConfigDirs_WhatCounts(t *testing.T) {
+	home := testHome(t)
+	def := filepath.Join(home, ".claude")
+	// Another tool's directory, and a machine that has never used ~/.claude.
+	if err := os.MkdirAll(filepath.Join(home, ".claude-mem", "projects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	work := mkdir(t, filepath.Join(home, ".claude-work"))
+	if got := dirs(t); !slices.Equal(got, []string{work}) {
+		t.Errorf("only work is used: %v", got)
+	}
+	// One without a name counts, and which account this process was started on
+	// does not.
+	client := mkdir(t, filepath.Join(home, ".claude-clientA"))
+	mkdir(t, def)
+	t.Setenv("CLAUDE_CONFIG_DIR", mkdir(t, filepath.Join(home, "elsewhere")))
+	if got := dirs(t); !slices.Equal(got, []string{def, work, client}) {
+		t.Errorf("all: %v", got)
+	}
+}
+
+// While ~/.claude cannot be read it keeps the first place, and the others stay.
+func TestClaudeConfigDirs_Unavailable(t *testing.T) {
+	home := testHome(t)
+	def := filepath.Join(home, ".claude")
+	link(t, filepath.Join(home, "drive", "claude"), def)
+	link(t, filepath.Join(home, "drive", "old"), filepath.Join(home, ".claude-old"))
+	work := mkdir(t, filepath.Join(home, ".claude-work"))
+	if got := dirs(t); !slices.Equal(got, []string{def, work}) {
+		t.Errorf("found: %v", got)
+	}
+	gone, err := UnavailableClaudeDirs(Config{})
+	if err != nil || len(gone) != 2 || gone[def] == "" || gone[filepath.Join(home, ".claude-old")] == "" {
+		t.Errorf("unavailable: %v %v", gone, err)
+	}
+	before := ClaudeDirKey(def)
+	mkdir(t, filepath.Join(home, "drive", "claude"))
+	if got := ClaudeDirKey(def); got != before {
+		t.Errorf("the key was %s and is %s now that the drive is there", before, got)
+	}
+}
+
+func TestClaudeConfigDirs_HomeCannotBeListed(t *testing.T) {
+	home := testHome(t)
+	mkdir(t, filepath.Join(home, ".claude"))
+	mkdir(t, filepath.Join(home, ".claude-work"))
+	if err := os.Chmod(home, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(home, 0o700)
+	if _, err := os.ReadDir(home); err == nil {
+		t.Skip("this user can read everything")
+	}
+	if got, err := ClaudeConfigDirs(Config{}); err == nil {
+		t.Errorf("no error, but %v", got)
+	}
+}
+
+// A dir that ~/.claude leads to and that was only ever used as ~/.claude has its
+// login beside that. With a state file of its own it is read by its own path.
+func TestClaudeStateFile_LinkedByHand(t *testing.T) {
+	home := testHome(t)
+	def, work := filepath.Join(home, ".claude"), filepath.Join(home, ".claude-work")
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link(t, work, def)
+	if err := os.WriteFile(def+".json", []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inherited := []string{"A=b", "CLAUDE_CONFIG_DIR=/x", "CLAUDE_CODE_MULTI_ACCOUNT=x", "CLAUDE_SECURESTORAGE_CONFIG_DIR=/x"}
+	if got := ClaudeStateFile(work); got != def+".json" {
+		t.Errorf("state file: %s", got)
+	}
+	if got := ClaudeEnv(inherited, work); !slices.Equal(got, []string{"A=b"}) {
+		t.Errorf("env: %v", got)
+	}
+	mkdir(t, work)
+	if got := ClaudeStateFile(work); got != filepath.Join(work, ".claude.json") {
+		t.Errorf("own state file: %s", got)
+	}
+	if got := ClaudeEnv(inherited, work); !slices.Equal(got, []string{"A=b", "CLAUDE_CONFIG_DIR=" + work}) {
+		t.Errorf("own env: %v", got)
+	}
+	for _, d := range []string{"", def} {
+		if got := ClaudeEnv(inherited, d); !slices.Equal(got, []string{"A=b"}) {
+			t.Errorf("env of %q: %v", d, got)
+		}
+	}
+}

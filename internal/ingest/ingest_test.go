@@ -533,3 +533,52 @@ func TestRun_KeepsTheLongestCopyOfASession(t *testing.T) {
 		}
 	}
 }
+
+// While the dir with the long copy is gone, on a drive that is not mounted, a
+// short copy elsewhere must not take its place. A long copy that was deleted from
+// a dir that is there is gone for good.
+func TestRun_AShortCopyDoesNotReplaceOneThatIsAway(t *testing.T) {
+	const session = "11111111-1111-1111-1111-111111111111"
+	home := t.TempDir()
+	for _, k := range []string{"HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
+		t.Setenv(k, home)
+	}
+	ctx := context.Background()
+	s, err := store.Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DB.Close()
+	long, short := filepath.Join(home, "long"), filepath.Join(home, "short")
+	file := func(dir string) string { return filepath.Join(dir, "projects", "p", session+".jsonl") }
+	for dir, n := range map[string]int{long: 5, short: 2} {
+		var out []map[string]any
+		for i := range n {
+			out = append(out, assistantRecord(fmt.Sprintf("2026-01-01T00:%02d:00Z", i), fmt.Sprintf("req_%d", i), fmt.Sprintf("msg_%d", i), "claude-x", usageMap(100+i, 10, 0, 0, 0)))
+		}
+		mustWriteJSONL(t, file(dir), out)
+	}
+	turns := func(want int) {
+		t.Helper()
+		st, err := Run(ctx, s, Options{ConfigDirs: []string{long, short}, MinFileSize: 1, Force: true})
+		if err != nil {
+			t.Fatalf("Run: %v %v", err, st.Errors)
+		}
+		var n int
+		if err := s.DB.QueryRow(`SELECT COUNT(*) FROM turns WHERE session_uuid = ?`, session).Scan(&n); err != nil || n != want {
+			t.Errorf("%d turns, %v, want %d", n, err, want)
+		}
+	}
+	turns(5)
+	if err := os.Rename(long, long+"-away"); err != nil {
+		t.Fatal(err)
+	}
+	turns(5)
+	if err := os.Rename(long+"-away", long); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file(long)); err != nil {
+		t.Fatal(err)
+	}
+	turns(2)
+}
