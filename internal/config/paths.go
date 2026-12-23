@@ -286,6 +286,24 @@ func claudePlatform() string {
 	return multiaccount.PlatformLinux
 }
 
+// SessionConfigDir is the config dir that a Claude Code session uses, by the path
+// of its transcript, which Claude Code gives to status lines and hooks. The file
+// need not exist yet. Empty when the path does not say.
+func SessionConfigDir(transcript string) string {
+	if !filepath.IsAbs(transcript) {
+		return ""
+	}
+	in, err := claudeInputs()
+	if err != nil {
+		return ""
+	}
+	a, err := multiaccount.AccountOfFile(in, transcript, multiaccount.AccountOfFileOptions{NoLogins: true})
+	if err != nil || a == nil {
+		return ""
+	}
+	return a.ConfigDir
+}
+
 // ClaudeStateFile is where Claude Code keeps a config dir's global state. For
 // ~/.claude that is ~/.claude.json, beside the dir rather than in it, and for
 // any other dir it is inside. A dir without one that ~/.claude leads to has been

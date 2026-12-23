@@ -181,6 +181,29 @@ func TestClaudeConfigDirs_Unavailable(t *testing.T) {
 	}
 }
 
+func TestSessionConfigDir(t *testing.T) {
+	home := testHome(t)
+	work, personal := mkdir(t, filepath.Join(home, ".claude-work")), mkdir(t, filepath.Join(home, ".claude-personal"))
+	def := filepath.Join(home, ".claude")
+	t.Setenv("CLAUDE_CONFIG_DIR", work) // where this process runs says nothing about the session
+	for _, active := range []string{personal, work} {
+		link(t, active, def)
+		link(t, filepath.Join(active, ".claude.json"), def+".json")
+		for transcript, want := range map[string]string{
+			filepath.Join(personal, "projects", "-x", "new.jsonl"):          personal,
+			filepath.Join(def, "projects", "-x", "new.jsonl"):               active,
+			filepath.Join(home, "elsewhere", "projects", "-x", "new.jsonl"): filepath.Join(home, "elsewhere"),
+			filepath.Join(home, "notes.txt"):                                "",
+			"":                                                              "",
+			filepath.Join(".claude-work", "projects", "-x", "relative.jsonl"): "",
+		} {
+			if got := ClaudeDirKey(SessionConfigDir(transcript)); got != want {
+				t.Errorf("%s active, %s: %q, want %q", active, transcript, got, want)
+			}
+		}
+	}
+}
+
 func TestClaudeConfigDirs_HomeCannotBeListed(t *testing.T) {
 	home := testHome(t)
 	mkdir(t, filepath.Join(home, ".claude"))

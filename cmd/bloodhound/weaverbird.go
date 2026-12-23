@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -270,13 +271,14 @@ func weaverbirdValue(sess wb.Session, requested []string) ([]wb.Value, error) {
 	defer s.Close()
 
 	var vals []wb.Value
-	// The meter of the account this session spends, falling back to the
-	// primary when there is no session or it has not been ingested yet.
-	acct, _ := s.PrimaryAccountID(ctx)
-	if sess.SessionID != "" {
-		acct, _ = s.AccountForSession(ctx, sess.SessionID)
+	// The meter of the account this session spends, or the primary one when
+	// there is no session. Nothing for an account that was not recorded yet.
+	var payload struct {
+		TranscriptPath string `json:"transcript_path"`
 	}
-	if out, err := nowstate.Compute(ctx, s, acct, now); err == nil && out != nil {
+	_ = json.Unmarshal(sess.Raw, &payload)
+	acct := sessionAccount(ctx, s, sess.SessionID, payload.TranscriptPath)
+	if out, err := nowstate.Compute(ctx, s, acct, now); err == nil && out != nil && acct != 0 {
 		if out.Session != nil {
 			vals = append(vals, bucketValue("bloodhound.5h", "5h", out.Session, now))
 		}

@@ -37,41 +37,43 @@ for that exact session.`,
 			fmt.Fprintln(cmd.OutOrStdout(), cfg.StatuslinePrefix+" config error")
 			return nil
 		}
-		sessionUUID := readSessionUUIDFromStdin()
+		sessionUUID, transcript := readSessionFromStdin()
 		s, err := store.Open(ctx)
 		if err != nil {
 			fmt.Fprintln(cmd.OutOrStdout(), cfg.StatuslinePrefix+" db error")
 			return nil
 		}
 		defer s.Close()
-		fmt.Fprintln(cmd.OutOrStdout(), statusline.Render(ctx, cfg, s, time.Now(), sessionUUID))
+		fmt.Fprintln(cmd.OutOrStdout(), statusline.Render(ctx, cfg, s, time.Now(), sessionUUID,
+			sessionAccount(ctx, s, sessionUUID, transcript)))
 		return nil
 	},
 }
 
-// readSessionUUIDFromStdin extracts session_id from the JSON Claude Code
-// pipes into the statusline command. Returns "" when stdin is a TTY (the
+// readSessionFromStdin extracts session_id and transcript_path from the JSON
+// Claude Code pipes into the statusline command. Returns "" when stdin is a TTY (the
 // user ran `bloodhound status` manually), when the payload isn't JSON,
 // or when no session_id is present — the renderer falls back to
 // "most-recent active session" in those cases. Best-effort: never errors.
-func readSessionUUIDFromStdin() string {
+func readSessionFromStdin() (sessionUUID, transcript string) {
 	fi, err := os.Stdin.Stat()
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	// Only read when stdin is a pipe / regular file. A TTY means manual
 	// invocation; we'd hang waiting for input.
 	if fi.Mode()&os.ModeCharDevice != 0 {
-		return ""
+		return "", ""
 	}
 	var payload struct {
-		SessionID string `json:"session_id"`
+		SessionID      string `json:"session_id"`
+		TranscriptPath string `json:"transcript_path"`
 	}
 	// Cap stdin so a misbehaving caller can't stall the statusline.
 	if err := json.NewDecoder(io.LimitReader(os.Stdin, 64*1024)).Decode(&payload); err != nil {
-		return ""
+		return "", ""
 	}
-	return payload.SessionID
+	return payload.SessionID, payload.TranscriptPath
 }
 
 func init() {

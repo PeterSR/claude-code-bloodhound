@@ -7,6 +7,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/PeterSR/claude-code-bloodhound/internal/account"
+	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 	"github.com/PeterSR/claude-code-bloodhound/internal/inbox"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 )
@@ -36,6 +38,25 @@ func cliAccount(ctx context.Context, s *store.Store) (int64, error) {
 		return accountFlag, nil
 	}
 	return s.PrimaryAccountID(ctx)
+}
+
+// sessionAccount is the account whose meter a session spends: who the config dir
+// of its transcript is signed in to now. That is known before anything of the
+// session is ingested, and when it was just moved to another account. Without a
+// transcript the newest turn decides, and without a session it is the primary
+// account. The id is 0 for an account that was not recorded yet, so that nobody
+// takes the meter of another one for it.
+func sessionAccount(ctx context.Context, s *store.Store, sessionUUID, transcript string) int64 {
+	if sessionUUID == "" {
+		id, _ := s.PrimaryAccountID(ctx)
+		return id
+	}
+	if dir := config.SessionConfigDir(transcript); dir != "" {
+		a, _, _ := account.Spending(ctx, s, sessionUUID, dir)
+		return a.ID
+	}
+	id, _ := s.AccountForSession(ctx, sessionUUID)
+	return id
 }
 
 func main() {

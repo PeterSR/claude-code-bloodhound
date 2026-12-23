@@ -32,21 +32,19 @@ import (
 // Claude Code pipes its session_id into the statusline command, and
 // passing it lets us target the current session exactly instead of just
 // "most recent". Empty string falls back to most-recent-active.
-func Render(ctx context.Context, cfg config.Config, s *store.Store, now time.Time, sessionUUID string) string {
+//
+// accountID is the account whose meter the line shows: the one this session is
+// spending, which is what the person in it can actually run out of. 0 means
+// that nothing is recorded about it yet.
+func Render(ctx context.Context, cfg config.Config, s *store.Store, now time.Time, sessionUUID string, accountID int64) string {
 	prefix := cfg.StatuslinePrefix
 	if prefix != "" {
 		prefix += " "
 	}
 
-	// The line shows the meter of the account this session is spending,
-	// which is what the person in it can actually run out of.
-	var accountID int64
-	if sessionUUID != "" {
-		accountID, _ = s.AccountForSession(ctx, sessionUUID)
-	} else {
-		accountID, _ = s.PrimaryAccountID(ctx)
+	if accountID == 0 {
+		return prefix + "no data"
 	}
-
 	obs, err := s.LatestUsage(ctx, accountID)
 	if err != nil || obs == nil {
 		return prefix + "no data"
