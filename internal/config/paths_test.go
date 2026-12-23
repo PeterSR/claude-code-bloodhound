@@ -181,6 +181,23 @@ func TestClaudeConfigDirs_Unavailable(t *testing.T) {
 	}
 }
 
+// The link of a deleted account is told apart from one to a drive that is not
+// mounted. ~/.claude keeps the first place in both cases.
+func TestClaudeConfigDirs_Deleted(t *testing.T) {
+	home := testHome(t)
+	def, usb := filepath.Join(home, ".claude"), filepath.Join(home, ".claude-usb")
+	link(t, filepath.Join(home, "deleted"), def)
+	link(t, filepath.Join(home, "drive", "x", "claude"), usb)
+	work := mkdir(t, filepath.Join(home, ".claude-work"))
+	if got := dirs(t); !slices.Equal(got, []string{def, work}) {
+		t.Errorf("found: %v", got)
+	}
+	away, err := UnavailableClaudeDirs(Config{})
+	if err != nil || len(away) != 2 || away[def] != ClaudeDirGone || away[usb] == ClaudeDirGone {
+		t.Errorf("unavailable: %v %v", away, err)
+	}
+}
+
 func TestSessionConfigDir(t *testing.T) {
 	home := testHome(t)
 	work, personal := mkdir(t, filepath.Join(home, ".claude-work")), mkdir(t, filepath.Join(home, ".claude-personal"))

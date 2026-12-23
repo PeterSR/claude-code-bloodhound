@@ -464,6 +464,9 @@ func doctorAccounts(ctx context.Context, w io.Writer, s *store.Store, rep *docto
 		cd := doctorClaudeDir{Dir: d, StateFile: config.ClaudeStateFile(d), AccountID: current[key]}
 		ident, err := account.Read(d)
 		switch {
+		case away[key] == config.ClaudeDirGone:
+			cd.Error = away[key]
+			fmt.Fprintf(w, "  dir %s: deleted or moved, only a link to it is left\n", d)
 		case away[key] != "":
 			cd.Error = away[key]
 			fmt.Fprintf(w, "  dir %s: cannot be read now (%s), so its sessions are left alone until it can\n", d, away[key])

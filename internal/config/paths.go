@@ -227,7 +227,8 @@ func discoverClaudeDirs() ([]string, error) {
 		}
 	}
 	// One that cannot be read now is left out until it can. ~/.claude keeps its
-	// place, or another account would be the primary one meanwhile.
+	// place, or another account would be the primary one meanwhile. That goes for
+	// one that is gone too: its dir can be back, and what is recorded about it stays.
 	for _, a := range found.Unavailable {
 		if len(first) == 0 && a.Key == key {
 			first = append(first, a.ConfigDir)
@@ -239,6 +240,10 @@ func discoverClaudeDirs() ([]string, error) {
 	}
 	return dirs, nil
 }
+
+// ClaudeDirGone is the reason of UnavailableClaudeDirs for a link that leads to
+// nothing, where the dir it led to would be seen. It was deleted or moved.
+const ClaudeDirGone = multiaccount.StateGone
 
 // UnavailableClaudeDirs returns the accounts that are there but cannot be read
 // now, each with the reason, unless claude_dirs says what to watch.

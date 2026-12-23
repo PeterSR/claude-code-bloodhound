@@ -47,7 +47,7 @@ If you run several Claude Code accounts, each with a config dir of its own, bloo
 
 Accounts are found as [claude-code-multi-account-spec](https://github.com/PeterSR/claude-code-multi-account-spec) describes them. `~/.claude` may be a link that is switched from one account to another: history is kept under the real directory, so it stays with the account it belongs to. Bloodhound also shares its latest endpoint reading the way that spec describes, so other tools on the machine do not have to spend the endpoint's budget again. The file holds percentages and reset times, never a token.
 
-`bloodhound doctor` lists the dirs it watches and who is signed in to each. An account that cannot be read, for example because its drive is not mounted, is listed there too. It is left alone until it is back, and nothing recorded about it changes meanwhile.
+`bloodhound doctor` lists the dirs it watches and who is signed in to each. An account that cannot be read, for example because its drive is not mounted, is listed there too. It is left alone until it is back, and nothing recorded about it changes meanwhile. For a link that is left of a deleted account it says that.
 
 ## Asking bloodhound from a session
 
