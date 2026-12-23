@@ -12,7 +12,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/config"
@@ -42,17 +44,28 @@ type stateFile struct {
 // Read reports who dir is logged in to. A missing state file, or one with no
 // OAuth login, is not an error: it yields the dir's synthetic account. A state
 // file that exists but will not parse is an error, because Claude Code
-// rewrites it constantly and a torn read must not be mistaken for a logout. So is
-// a dir, or a state file behind a link, that is not there now.
+// rewrites it constantly and a torn read must not be mistaken for a logout.
+//
+// A dir that is not there, behind a dead link or closed to this user is an error
+// too, whatever ~/.claude.json says: that file is beside ~/.claude, so it can be
+// read then, but the dir may be one that has a login of its own. The same goes
+// for a state file behind a dead link. Only a machine that has neither ~/.claude
+// nor its state file has nobody signed in yet.
 func Read(dir string) (Identity, error) {
 	synthetic := Identity{AccountIdentity: store.AccountIdentity{AccountUUID: "dir:" + config.ClaudeDirKey(dir)}}
 
+	if _, err := os.Stat(dir); err != nil {
+		if notUsedYet(dir) {
+			return synthetic, nil
+		}
+		return Identity{}, err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".claude.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Identity{}, err
+	}
 	file := config.ClaudeStateFile(dir)
 	data, err := os.ReadFile(file)
 	if errors.Is(err, os.ErrNotExist) {
-		if _, serr := os.Stat(dir); serr != nil {
-			return Identity{}, serr
-		}
 		if _, lerr := os.Lstat(file); errors.Is(lerr, os.ErrNotExist) {
 			return synthetic, nil
 		}
@@ -82,6 +95,16 @@ func Read(dir string) (Identity, error) {
 		},
 		OAuth: true,
 	}, nil
+}
+
+// notUsedYet reports whether dir is ~/.claude on a machine without Claude Code.
+func notUsedYet(dir string) bool {
+	if !config.IsDefaultClaudeDir(dir) {
+		return false
+	}
+	_, derr := os.Lstat(dir)
+	_, ferr := os.Lstat(config.ClaudeStateFile(dir))
+	return errors.Is(derr, os.ErrNotExist) && errors.Is(ferr, os.ErrNotExist)
 }
 
 // ErrNotSeen is returned for an account that no ingest or poll has recorded yet.
@@ -141,13 +164,26 @@ func Spending(ctx context.Context, s *store.Store, sessionUUID, dir string) (acc
 	return store.Account{}, false, ErrNotSeen
 }
 
-// Observe reads dir's login and records it, returning the account id.
+// Observe reads dir's login and records it, returning the account id. A dir that
+// is gone or empty can be a drive that is not mounted, so it gets no other login
+// than it had.
 func Observe(ctx context.Context, s *store.Store, dir string, now time.Time) (int64, Identity, error) {
 	ident, err := Read(dir)
 	if err != nil {
 		return 0, Identity{}, err
 	}
 	key := config.ClaudeDirKey(dir)
+	if goneOrEmpty(dir) {
+		logins, err := s.LoginsFor(ctx, key)
+		if err != nil {
+			return 0, Identity{}, err
+		}
+		if n := len(logins); n > 0 {
+			if now, _, err := Current(ctx, s, dir); err != nil || now.ID != logins[n-1].AccountID {
+				return 0, Identity{}, fmt.Errorf("%s was in use and has nothing in it now", dir)
+			}
+		}
+	}
 	def, err := config.DefaultClaudeDir()
 	if err != nil {
 		return 0, Identity{}, err
@@ -157,4 +193,14 @@ func Observe(ctx context.Context, s *store.Store, dir string, now time.Time) (in
 		return 0, Identity{}, err
 	}
 	return id, ident, nil
+}
+
+func goneOrEmpty(dir string) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	defer f.Close()
+	_, err = f.Readdirnames(1)
+	return errors.Is(err, io.EOF)
 }

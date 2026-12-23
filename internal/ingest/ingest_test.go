@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PeterSR/claude-code-bloodhound/internal/account"
+	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 )
 
@@ -581,4 +583,127 @@ func TestRun_AShortCopyDoesNotReplaceOneThatIsAway(t *testing.T) {
 		t.Fatal(err)
 	}
 	turns(2)
+}
+
+// Whatever way a dir is away, neither the poll nor the ingest gives it another
+// login or makes another account the primary one, also not once it is back.
+func TestADirThatIsAwayKeepsItsLogin(t *testing.T) {
+	ctx := context.Background()
+	closed := func(mode os.FileMode) func(dir, state string) func() {
+		return func(dir, _ string) func() {
+			_ = os.Chmod(dir, mode)
+			return func() { _ = os.Chmod(dir, 0o700) }
+		}
+	}
+	move := func(path string) func() {
+		_ = os.Rename(path, path+"-away")
+		return func() { _ = os.RemoveAll(path); _ = os.Rename(path+"-away", path) }
+	}
+	ways := map[string]func(dir, state string) func(){
+		"missing or a dead link": func(dir, _ string) func() { return move(dir) },
+		"no access":              closed(0),
+		"cannot be entered":      closed(0o400),
+		"cannot be listed":       closed(0o300),
+		"empty mount point": func(dir, _ string) func() {
+			back := move(dir)
+			_ = os.Mkdir(dir, 0o700)
+			return back
+		},
+		"state file unreadable": func(_, state string) func() {
+			_ = os.Chmod(state, 0)
+			return func() { _ = os.Chmod(state, 0o600) }
+		},
+		"state file behind a dead link": func(_, state string) func() {
+			back := move(state)
+			_ = os.Symlink(state+"-nowhere", state)
+			return back
+		},
+		"projects unreadable": func(dir, _ string) func() { return closed(0)(filepath.Join(dir, "projects"), "") },
+	}
+	// Where ~/.claude leads to, and whether that has a state file of its own.
+	shapes := map[string]struct {
+		dir string
+		own bool
+	}{
+		"~/.claude itself":                    {".claude", false},
+		"linked by hand to a named dir":       {".claude-work", true},
+		"the same, used as ~/.claude only":    {".claude-work", false},
+		"a link into dotfiles":                {"dotfiles/claude", false},
+		"a link to one that has its own file": {"dotfiles/claude", true},
+	}
+	for shape, is := range shapes {
+		for way, away := range ways {
+			t.Run(shape+", "+way, func(t *testing.T) {
+				home := t.TempDir()
+				for _, k := range []string{"HOME", "USERPROFILE", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
+					t.Setenv(k, home)
+				}
+				s, err := store.Open(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.DB.Close()
+				login := func(file, who string) {
+					t.Helper()
+					if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(file, []byte(`{"oauthAccount":{"accountUuid":"`+who+`"}}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				def, dir := filepath.Join(home, ".claude"), filepath.Join(home, filepath.FromSlash(is.dir))
+				state := def + ".json"
+				login(state, "beside")
+				login(filepath.Join(home, ".claude-other", ".claude.json"), "other")
+				for _, d := range []string{dir, filepath.Join(home, ".claude-other")} {
+					mustWriteJSONL(t, filepath.Join(d, "projects", "p", "11111111-1111-1111-1111-111111111111.jsonl"),
+						[]map[string]any{assistantRecord("2026-01-01T00:00:00Z", "req_1", "msg_1", "claude-x", usageMap(100, 10, 0, 0, 0))})
+				}
+				if is.own {
+					login(filepath.Join(dir, ".claude.json"), "own")
+				}
+				if dir != def {
+					if err := os.Symlink(dir, def); err != nil {
+						t.Skip(err)
+					}
+				}
+				look := func(when string) string {
+					t.Helper()
+					dirs, err := config.ClaudeConfigDirs(config.Config{})
+					if err != nil {
+						t.Fatal(when, err)
+					}
+					for _, d := range dirs {
+						_, _, _ = account.Observe(ctx, s, d, time.Now()) // the poll
+					}
+					if _, err := Run(ctx, s, Options{ConfigDirs: dirs, MinFileSize: 1}); err != nil {
+						t.Fatal(when, err)
+					}
+					logins, err := s.LoginsFor(ctx, config.ClaudeDirKey(dir))
+					if err != nil {
+						t.Fatal(err)
+					}
+					primary, err := s.PrimaryAccountID(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return fmt.Sprint(logins, " primary ", primary)
+				}
+				before := look("before")
+				if is.own && strings.HasPrefix(is.dir, ".claude-") {
+					state = filepath.Join(dir, ".claude.json")
+				}
+				back := away(dir, state)
+				during := look("away")
+				back()
+				if during != before {
+					t.Errorf("away: %s, was %s", during, before)
+				}
+				if after := look("back"); after != before {
+					t.Errorf("back: %s, was %s", after, before)
+				}
+			})
+		}
+	}
 }

@@ -1,9 +1,12 @@
 package account
 
 import (
+	"context"
+	"github.com/PeterSR/claude-code-bloodhound/internal/store"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/PeterSR/claude-code-bloodhound/internal/config"
 )
@@ -78,5 +81,35 @@ func TestReadOfWhatIsNotThereNow(t *testing.T) {
 	}
 	if id, err := Read(dir); err == nil {
 		t.Errorf("a state file behind a link into nowhere: %+v", id)
+	}
+}
+
+// A machine that Claude Code was not used on yet has nobody signed in, which is
+// no error, and the first login is recorded as usual.
+func TestObserveBeforeClaudeCodeIsUsed(t *testing.T) {
+	home := t.TempDir()
+	for _, k := range []string{"HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
+		t.Setenv(k, home)
+	}
+	ctx := context.Background()
+	s, err := store.Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	dir := filepath.Join(home, ".claude")
+	for range 2 {
+		if _, ident, err := Observe(ctx, s, dir, time.Now()); err != nil || ident.OAuth {
+			t.Errorf("not used yet: %+v, %v", ident, err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "projects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+".json", []byte(`{"oauthAccount":{"accountUuid":"acc-1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ident, err := Observe(ctx, s, dir, time.Now()); err != nil || ident.AccountUUID != "acc-1" {
+		t.Errorf("signed in: %+v, %v", ident, err)
 	}
 }
